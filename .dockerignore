@@ -1,0 +1,11 @@
+.git
+.gitignore
+.codex
+dist
+tmp
+__pycache__
+*.py[cod]
+node_modules
+npm-debug.log
+README.md
+.DS_Store
