@@ -11,6 +11,7 @@
   const selectedSummary = document.getElementById("selectedSummary");
   const startButton = document.getElementById("startButton");
   const cutsceneDebugButton = document.getElementById("cutsceneDebugButton");
+  const fogToggleButton = document.getElementById("fogToggleButton");
   const heroName = document.getElementById("heroName");
   const heroRole = document.getElementById("heroRole");
   const waveValue = document.getElementById("waveValue");
@@ -26,6 +27,7 @@
   const overlayTitle = document.getElementById("overlayTitle");
   const overlayText = document.getElementById("overlayText");
   const canvas = document.getElementById("gameCanvas");
+  const fogCanvas = document.getElementById("fogCanvas");
   const ctx = canvas.getContext("2d");
   const gameChrome = document.querySelector(".game-chrome");
   const touchButtons = Array.from(document.querySelectorAll(".touch-button"));
@@ -34,6 +36,24 @@
     willReadFrequently: true,
   });
   const frameMetricsCache = new Map();
+  const fogRenderer = {
+    gl: null,
+    program: null,
+    buffer: null,
+    attribs: null,
+    uniforms: null,
+    particleProgram: null,
+    particleBuffer: null,
+    particleAttribs: null,
+    particleUniforms: null,
+    textures: {
+      reeanaGradient: null,
+      reeanaThickGradient: null,
+      reeanaFlame: null,
+      reeanaHeart: null,
+    },
+    reeanaAuraSystem: null,
+  };
 
   const TILE_W = 72;
   const TILE_H = 36;
@@ -52,9 +72,828 @@
   const RAIL_LANE_MIN = 3.2;
   const RAIL_LANE_MAX = 9.7;
   const TAU = Math.PI * 2;
+  const STORAGE_KEYS = {
+    glEffectsEnabled: "galli:webgl-effects-enabled",
+    legacyFogEnabled: "galli:webgl-fog-enabled",
+  };
+  const FOG_MAX_ACTORS = 12;
+  const FOG_MAX_DISTURBANCES = 6;
+  const GL_LIGHTNING_MAX_SEGMENTS = 48;
+  const REEANA_GL_PARTICLE_STRIDE = 7;
+  const REEANA_GL_MAX_FLAME_PARTICLES = 148;
+  const REEANA_GL_MAX_HEART_PARTICLES = 28;
   const FLOOR_SEEDS = Array.from({ length: MAP_H }, (_, y) =>
     Array.from({ length: MAP_W }, (_, x) => ((x * 17 + y * 23) % 9) / 8),
   );
+  const REEANA_AURA_PARTICLE_SOURCE = {
+    fireEmitRate: { start: 240, peak: 5000 },
+    fireSize: { start: 11, peak: 24 },
+    fireSizeVariance: { start: 0.65, peak: 1.0 },
+    fireEmitAngleVariance: { start: 0.42, peak: Math.PI / 2 },
+    fireSpeed: { start: 96, peak: 500 },
+    fireSpeedVariance: { start: 0.28, peak: 0.8 },
+    fireDeathSpeed: { start: 0.0016, peak: 0.0009 },
+    fireTriangleness: { start: 0.00008, peak: 0.0003 },
+    windTurbulance: { start: 0.00008, peak: 0.0003 },
+    sparkEmitRate: { start: 0.6, peak: 7.2 },
+    sparkSize: { start: 6.0, peak: 10.0 },
+    sparkSizeVariance: { start: 0.2, peak: 0.5 },
+    sparkSpeed: { start: 184.0, peak: 420.0 },
+    sparkSpeedVariance: { start: 0.2, peak: 0.8 },
+    sparkDeathSpeed: { start: 0.0085, peak: 0.0045 },
+  };
+  const REEANA_TRANSFORM_HEAT_TIMING = {
+    chargeStart: 0.16,
+    snap: 3.55 / 5.82,
+    explosion: 5.18 / 5.82,
+    settle: 5.3 / 5.82,
+  };
+
+  const FOG_VERTEX_SHADER = `
+    attribute vec2 a_position;
+    varying vec2 v_uv;
+
+    void main() {
+      v_uv = a_position * 0.5 + 0.5;
+      gl_Position = vec4(a_position, 0.0, 1.0);
+    }
+  `;
+
+  const AURA_PARTICLE_VERTEX_SHADER = `
+    precision mediump float;
+
+    attribute vec2 a_position;
+    attribute float a_size;
+    attribute vec4 a_color;
+
+    uniform vec2 u_resolution;
+
+    varying vec4 v_color;
+
+    void main() {
+      vec2 clip = vec2(
+        (a_position.x / max(u_resolution.x, 1.0)) * 2.0 - 1.0,
+        1.0 - (a_position.y / max(u_resolution.y, 1.0)) * 2.0
+      );
+      gl_Position = vec4(clip, 0.0, 1.0);
+      gl_PointSize = a_size;
+      v_color = a_color;
+    }
+  `;
+
+  const AURA_PARTICLE_FRAGMENT_SHADER = `
+    precision mediump float;
+
+    uniform sampler2D u_texture;
+    varying vec4 v_color;
+
+    void main() {
+      vec4 texColor = texture2D(u_texture, gl_PointCoord);
+      float alpha = texColor.a * v_color.a;
+      gl_FragColor = vec4(v_color.rgb, alpha);
+    }
+  `;
+
+  const FOG_FRAGMENT_SHADER = `
+    precision mediump float;
+
+    varying vec2 v_uv;
+
+    uniform vec2 u_resolution;
+    uniform float u_time;
+    uniform float u_floorTop;
+    uniform float u_floorBottom;
+    uniform float u_marginLeft;
+    uniform float u_pixelsPerUnit;
+    uniform float u_cameraX;
+    uniform float u_laneMin;
+    uniform float u_laneMax;
+    uniform vec2 u_shakeOffset;
+    uniform float u_actorCount;
+    uniform vec4 u_actorData[${FOG_MAX_ACTORS}];
+    uniform float u_disturbanceCount;
+    uniform vec4 u_disturbanceData[${FOG_MAX_DISTURBANCES}];
+    uniform float u_lightningActive;
+    uniform float u_lightningAlpha;
+    uniform float u_lightningAfterimage;
+    uniform float u_lightningCharge;
+    uniform float u_lightningIntensity;
+    uniform vec2 u_lightningCenter;
+    uniform vec2 u_stormFocus;
+    uniform float u_lightningSegmentCount;
+    uniform vec4 u_lightningSegments[${GL_LIGHTNING_MAX_SEGMENTS}];
+    uniform float u_reeanaAuraActive;
+    uniform float u_reeanaAuraIntensity;
+    uniform float u_reeanaAuraPulse;
+    uniform float u_reeanaAuraProgress;
+    uniform float u_reeanaAuraDarkEnergy;
+    uniform vec2 u_reeanaAuraOrigin;
+    uniform vec2 u_reeanaAuraShell;
+    uniform vec4 u_reeanaFireMetricsA;
+    uniform vec4 u_reeanaFireMetricsB;
+    uniform vec4 u_reeanaSparkMetricsA;
+    uniform vec4 u_reeanaSparkMetricsB;
+    uniform sampler2D u_reeanaParticleTexture;
+    uniform sampler2D u_reeanaHeartTexture;
+
+    float hash(vec2 p) {
+      return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+    }
+
+    float noise(vec2 p) {
+      vec2 i = floor(p);
+      vec2 f = fract(p);
+      float a = hash(i);
+      float b = hash(i + vec2(1.0, 0.0));
+      float c = hash(i + vec2(0.0, 1.0));
+      float d = hash(i + vec2(1.0, 1.0));
+      vec2 u = f * f * (3.0 - 2.0 * f);
+      return mix(a, b, u.x) + (c - a) * u.y * (1.0 - u.x) + (d - b) * u.x * u.y;
+    }
+
+    float fbm(vec2 p) {
+      float value = 0.0;
+      float amplitude = 0.5;
+      for (int i = 0; i < 4; i++) {
+        value += noise(p) * amplitude;
+        p = p * 2.03 + vec2(12.4, -7.1);
+        amplitude *= 0.5;
+      }
+      return value;
+    }
+
+    float segmentDistance(vec2 p, vec2 a, vec2 b) {
+      vec2 pa = p - a;
+      vec2 ba = b - a;
+      float denom = max(dot(ba, ba), 0.0001);
+      float h = clamp(dot(pa, ba) / denom, 0.0, 1.0);
+      return length(pa - ba * h);
+    }
+
+    float heartMask(vec2 p) {
+      vec2 q = vec2(p.x * 1.08, -p.y + 0.18) * 1.42;
+      float x2 = q.x * q.x;
+      float y2 = q.y * q.y;
+      float h = pow(x2 + y2 - 1.0, 3.0) - x2 * q.y * y2;
+      return smoothstep(0.12, -0.12, h);
+    }
+
+    void main() {
+      vec2 frag = vec2(
+        gl_FragCoord.x - u_shakeOffset.x,
+        u_resolution.y - gl_FragCoord.y - u_shakeOffset.y
+      );
+      vec3 accumPremul = vec3(0.0);
+      float accumAlpha = 0.0;
+
+      float bandIn = smoothstep(u_floorTop - 18.0, u_floorTop + 54.0, frag.y);
+      float bandOut = 1.0 - smoothstep(u_floorBottom - 28.0, u_floorBottom + 18.0, frag.y);
+      float band = clamp(bandIn * bandOut, 0.0, 1.0);
+
+      if (band > 0.001) {
+        float depthRatio = clamp(
+          (frag.y - u_floorTop) / max(1.0, u_floorBottom - u_floorTop),
+          0.0,
+          1.0
+        );
+        vec2 world = vec2(
+          (frag.x - u_marginLeft) / max(1.0, u_pixelsPerUnit) + u_cameraX,
+          mix(u_laneMin, u_laneMax, depthRatio)
+        );
+
+        vec2 screenUv = frag / max(u_resolution, vec2(1.0));
+        vec2 flowOffset = vec2(0.0);
+        float actorVoid = 0.0;
+        float actorWake = 0.0;
+        float actorLift = 0.0;
+        for (int i = 0; i < ${FOG_MAX_ACTORS}; i++) {
+          if (float(i) >= u_actorCount) {
+            break;
+          }
+          vec4 actor = u_actorData[i];
+          vec2 rel = world - actor.xy;
+          vec2 vel = actor.zw;
+          float speed = clamp(length(vel) * 3.8, 0.0, 1.6);
+          vec2 dir = normalize(vel + vec2(0.0001, 0.0));
+          vec2 influenceField = rel * vec2(1.1, 3.05);
+          float influence = exp(-dot(influenceField, influenceField));
+          vec2 wakeRel = rel + dir * (0.42 + speed * 0.34);
+          float wake = exp(-dot(
+            wakeRel * vec2(0.84, 2.05),
+            wakeRel * vec2(0.84, 2.05)
+          ));
+          float crossWake = exp(-dot(
+            rel * vec2(1.6, 3.6),
+            rel * vec2(1.6, 3.6)
+          ));
+          flowOffset += dir * influence * (0.16 + speed * 0.42);
+          flowOffset += vec2(-dir.y, dir.x) * (wake * 0.22 + influence * 0.08) *
+            sin(u_time * 4.0 + float(i) * 1.37);
+          actorVoid += influence * (0.19 + speed * 0.28);
+          actorWake += wake * (0.18 + speed * 0.34) + crossWake * 0.06;
+          actorLift += influence * 0.04;
+        }
+
+        float disturbanceVoid = 0.0;
+        float disturbanceEdge = 0.0;
+        for (int i = 0; i < ${FOG_MAX_DISTURBANCES}; i++) {
+          if (float(i) >= u_disturbanceCount) {
+            break;
+          }
+          vec4 disturbance = u_disturbanceData[i];
+          vec2 rel = world - disturbance.xy;
+          float radius = max(0.14, disturbance.z);
+          float intensity = disturbance.w;
+          vec2 local = rel / vec2(radius * 1.1, radius * 2.55);
+          float influence = exp(-dot(local, local));
+          float edge = exp(-pow(length(local) - 0.82, 2.0) * 8.0);
+          flowOffset += normalize(vec2(rel.y, -rel.x) + vec2(0.0001, 0.0001)) *
+            edge *
+            intensity *
+            0.16;
+          flowOffset -= normalize(rel + vec2(0.0001, 0.0)) * influence * intensity * 0.12;
+          disturbanceVoid += influence * intensity * 0.84;
+          disturbanceEdge += edge * intensity * 0.46;
+        }
+
+        vec2 slowSample = vec2(world.x * 0.34, world.y * 0.72);
+        float slowField = fbm(
+          slowSample * vec2(1.0, 1.12) +
+          flowOffset * 2.4 +
+          vec2(u_time * 0.05, -u_time * 0.025)
+        );
+        float swirlField = fbm(
+          slowSample * vec2(2.2, 1.5) -
+          vec2(u_time * 0.14, -u_time * 0.1) +
+          flowOffset * 3.4
+        );
+        float gustField = fbm(
+          slowSample * vec2(3.8, 2.4) +
+          vec2(-u_time * 0.21, u_time * 0.13) +
+          flowOffset * 1.7
+        );
+        float microField = noise(
+          slowSample * vec2(7.2, 5.8) +
+          vec2(u_time * 0.7, -u_time * 0.42) +
+          flowOffset * 1.15
+        );
+        float density =
+          slowField * 0.48 +
+          swirlField * 0.38 +
+          gustField * 0.3 +
+          microField * 0.12 +
+          actorWake * 0.44 +
+          disturbanceEdge * 0.52;
+        float veil = smoothstep(0.24, 0.92, density);
+        float depthFade =
+          smoothstep(0.01, 0.46, depthRatio) *
+          (1.0 - smoothstep(0.84, 1.0, depthRatio));
+        float lowBank = 1.0 - smoothstep(0.42, 0.82, depthRatio);
+        float ripple =
+          0.88 +
+          sin(
+            world.x * 0.82 +
+            u_time * 0.58 +
+            slowField * 3.4 +
+            gustField * 2.2
+          ) *
+            0.12;
+        float carve = clamp(actorVoid * 0.8 + disturbanceVoid * 0.92, 0.0, 0.86);
+        float fogAlpha =
+          band *
+          depthFade *
+          (
+            0.16 +
+            lowBank * 0.11 +
+            veil * 0.34 +
+            actorWake * 0.12 +
+            disturbanceEdge * 0.16 +
+            actorLift * 0.08
+          );
+        fogAlpha *= 1.0 - carve;
+        fogAlpha *= 0.92 + (1.0 - abs(screenUv.x * 2.0 - 1.0)) * 0.08;
+        fogAlpha *= 1.02 + gustField * 0.08 + microField * 0.05;
+        fogAlpha = clamp(fogAlpha * ripple, 0.0, 0.54);
+
+        vec3 baseColor = mix(
+          vec3(0.08, 0.12, 0.11),
+          vec3(0.28, 0.34, 0.32),
+          clamp(veil * 0.72 + gustField * 0.22, 0.0, 1.0)
+        );
+        float highlight = smoothstep(0.56, 0.98, swirlField * 0.72 + gustField * 0.38);
+        vec3 edgeColor = mix(
+          vec3(0.32, 0.38, 0.35),
+          vec3(0.68, 0.76, 0.72),
+          clamp(disturbanceEdge * 0.65 + actorWake * 0.55 + highlight * 0.35, 0.0, 1.0)
+        );
+        vec3 fogColor = mix(
+          baseColor,
+          edgeColor,
+          clamp(highlight * 0.24 + actorWake * 0.32 + disturbanceEdge * 0.38, 0.0, 1.0)
+        );
+        fogColor = mix(
+          fogColor,
+          vec3(0.74, 0.84, 0.88),
+          clamp(disturbanceEdge * 0.14 + actorWake * 0.1, 0.0, 0.22)
+        );
+
+        if (u_reeanaAuraActive > 0.001) {
+          vec2 auraShell = max(u_reeanaAuraShell, vec2(1.0));
+          float progress = clamp(u_reeanaAuraProgress, 0.0, 1.0);
+          vec2 floorRel = vec2(
+            (frag.x - u_reeanaAuraOrigin.x) / max(1.0, auraShell.x * 0.92),
+            (frag.y - (u_reeanaAuraOrigin.y + auraShell.y * 0.82)) /
+              max(1.0, auraShell.y * 0.36)
+          );
+          float auraNoise = fbm(
+            floorRel * vec2(3.6, 2.2) + vec2(u_time * 0.42, -u_time * 0.16)
+          );
+          float floorPulse = smoothstep(
+            1.06,
+            0.16,
+            length(floorRel) + auraNoise * 0.1
+          );
+          float floorGlow = smoothstep(
+            1.24,
+            0.22,
+            length(
+              vec2(
+                floorRel.x * 0.84,
+                floorRel.y * 1.18 + 0.1
+              )
+            ) +
+              auraNoise * 0.08
+          );
+          fogAlpha = clamp(
+            fogAlpha +
+              (floorPulse * (0.02 + progress * 0.07) +
+                floorGlow * (0.01 + progress * 0.03)) *
+                u_reeanaAuraIntensity *
+                (0.82 + u_reeanaAuraPulse * 0.18),
+            0.0,
+            0.64
+          );
+          vec3 auraFloorDark = mix(
+            vec3(0.48, 0.08, 0.38),
+            vec3(0.05, 0.0, 0.16),
+            clamp(u_reeanaAuraDarkEnergy, 0.0, 1.0)
+          );
+          vec3 auraFloorHot = mix(
+            vec3(0.96, 0.32, 0.78),
+            vec3(0.46, 0.02, 1.0),
+            clamp(u_reeanaAuraDarkEnergy, 0.0, 1.0)
+          );
+          fogColor = mix(
+            fogColor,
+            auraFloorDark,
+            clamp(floorGlow * (0.08 + progress * 0.1), 0.0, 0.22)
+          );
+          fogColor = mix(
+            fogColor,
+            auraFloorHot,
+            clamp(floorPulse * (0.12 + progress * 0.14), 0.0, 0.32)
+          );
+        }
+
+        accumPremul += fogColor * fogAlpha * (1.0 - accumAlpha);
+        accumAlpha += fogAlpha * (1.0 - accumAlpha);
+      }
+
+      float lightningHalo = 0.0;
+      float lightningGlow = 0.0;
+      float lightningCore = 0.0;
+      if (u_lightningActive > 0.5 || u_lightningAfterimage > 0.001) {
+        for (int i = 0; i < ${GL_LIGHTNING_MAX_SEGMENTS}; i++) {
+          if (float(i) >= u_lightningSegmentCount) {
+            break;
+          }
+          vec4 seg = u_lightningSegments[i];
+          float d = segmentDistance(frag, seg.xy, seg.zw);
+          float flicker = 0.82 + 0.18 * sin(u_time * 64.0 + float(i) * 1.71);
+          lightningHalo +=
+            smoothstep(108.0 + u_lightningIntensity * 16.0, 0.0, d) * 0.055 * flicker;
+          lightningGlow +=
+            smoothstep(46.0 + u_lightningIntensity * 11.0, 0.0, d) * 0.1 * flicker;
+          lightningCore = max(
+            lightningCore,
+            smoothstep(6.0 + u_lightningIntensity * 1.2, 0.0, d) * flicker
+          );
+        }
+        lightningHalo = clamp(lightningHalo, 0.0, 1.0);
+        lightningGlow = clamp(lightningGlow, 0.0, 1.0);
+      }
+
+      vec2 screenUv = frag / max(u_resolution, vec2(1.0));
+      if (u_reeanaAuraActive > 0.001) {
+        vec2 auraShell = max(u_reeanaAuraShell, vec2(1.0));
+        vec2 auraRel = (frag - u_reeanaAuraOrigin) / auraShell;
+        float progress = clamp(u_reeanaAuraProgress, 0.0, 1.0);
+        float sizeBase = u_reeanaFireMetricsA.y;
+        float sizeVariance = u_reeanaFireMetricsA.z;
+        float angleVariance = u_reeanaFireMetricsA.w;
+        float speedBase = u_reeanaFireMetricsB.x;
+        float speedVariance = u_reeanaFireMetricsB.y;
+        float deathSpeed = u_reeanaFireMetricsB.z;
+        float windTurbulence = u_reeanaFireMetricsB.w * 2400.0;
+        float sparkSize = u_reeanaSparkMetricsA.y;
+        float sparkSizeVariance = u_reeanaSparkMetricsA.z;
+        float sparkSpeed = u_reeanaSparkMetricsA.w;
+        float sparkSpeedVariance = u_reeanaSparkMetricsB.x;
+        float sparkDeathSpeed = u_reeanaSparkMetricsB.y;
+        float triangleness = clamp(u_reeanaSparkMetricsB.z / 0.0003, 0.0, 1.0);
+        float rise = clamp(
+          (u_reeanaAuraOrigin.y - frag.y + auraShell.y * 0.46) /
+            max(1.0, auraShell.y * 1.26),
+          0.0,
+          1.0
+        );
+        float centerReveal = mix(
+          0.34,
+          1.0,
+          smoothstep(
+            0.12,
+            0.48,
+            length(vec2(auraRel.x * 1.26, (auraRel.y + 0.03) * 0.94))
+          )
+        );
+        float shellNoise = fbm(
+          auraRel * vec2(5.6, 4.2) + vec2(u_time * 0.72, -u_time * 0.56)
+        );
+        float taper = mix(
+          0.96,
+          0.2 + triangleness * 0.22,
+          rise
+        );
+        float windOffset =
+          sin(
+            (frag.x * 0.012 + frag.y * 0.004) +
+              u_time * (1.1 + progress * 2.3)
+          ) * (0.02 + windTurbulence);
+        float plume = smoothstep(
+          1.08,
+          0.18,
+          length(
+            vec2(
+              (auraRel.x + windOffset) / max(0.18, taper),
+              auraRel.y + 0.2 - rise * (0.54 + triangleness * 0.28)
+            )
+          ) +
+            shellNoise * 0.14 -
+            rise * 0.18
+        );
+        float plumeAlpha = plume *
+          (0.004 + progress * 0.012) *
+          centerReveal *
+          u_reeanaAuraIntensity *
+          (0.82 + u_reeanaAuraPulse * 0.16);
+        vec3 plumeColor = mix(
+          mix(
+            vec3(0.46, 0.08, 0.56),
+            vec3(0.025, 0.0, 0.12),
+            clamp(u_reeanaAuraDarkEnergy, 0.0, 1.0)
+          ),
+          mix(
+            vec3(0.98, 0.28, 0.82),
+            vec3(0.48, 0.03, 1.0),
+            clamp(u_reeanaAuraDarkEnergy, 0.0, 1.0)
+          ),
+          clamp(rise * 0.5 + shellNoise * 0.16 + progress * 0.14, 0.0, 1.0)
+        );
+        accumPremul += plumeColor * plumeAlpha * (1.0 - accumAlpha);
+        accumAlpha += plumeAlpha * (1.0 - accumAlpha);
+
+        float particleAlphaAccum = 0.0;
+        vec3 particleColorAccum = vec3(0.0);
+        float particleBudget = mix(
+          10.0,
+          42.0,
+          clamp(u_reeanaFireMetricsA.x / 5000.0, 0.0, 1.0)
+        );
+        for (int i = 0; i < 48; i++) {
+          float fi = float(i);
+          if (fi > particleBudget) {
+            continue;
+          }
+          float seed = hash(vec2(fi * 13.17, 7.31 + fi));
+          float laneSeed = hash(vec2(fi * 5.1, 22.4));
+          float phaseSpeed =
+            0.22 +
+            speedBase / 320.0 +
+            seed * speedVariance * 0.46 +
+            windTurbulence * 12.0;
+          float risePhase =
+            fract(1.0 - u_time * phaseSpeed - fi * (0.034 + progress * 0.004));
+          float size = sizeBase * (0.72 + seed * (0.48 + sizeVariance * 0.4));
+          float life = clamp(
+            1.0 - risePhase * mix(0.42, 1.0, clamp(deathSpeed * 40.0, 0.0, 1.0)),
+            0.0,
+            1.0
+          );
+          float sideBias = seed < 0.5 ? -1.0 : 1.0;
+          float lateral =
+            sideBias *
+            mix(0.08, 0.46, laneSeed) *
+            mix(0.14, 0.54 + angleVariance * 0.38, progress) *
+            (0.24 + risePhase * 0.76);
+          float sway =
+            sin(u_time * (1.24 + seed * 1.8) + fi * 1.34) *
+            (0.02 + progress * 0.07 + windTurbulence);
+          vec2 sparkPos = u_reeanaAuraOrigin +
+            vec2(
+              (lateral + sway) * auraShell.x,
+              auraShell.y *
+                (0.44 - risePhase * mix(0.24, 1.56, clamp(speedBase / 220.0, 0.0, 1.0)))
+            );
+          vec2 local = (frag - sparkPos) / max(4.0, size * 1.36);
+          vec2 texUv = local * 0.5 + 0.5;
+          float texMask = 0.0;
+          if (
+            texUv.x >= 0.0 &&
+            texUv.x <= 1.0 &&
+            texUv.y >= 0.0 &&
+            texUv.y <= 1.0
+          ) {
+            texMask = texture2D(u_reeanaParticleTexture, texUv).a;
+          }
+          float softGlow = smoothstep(
+            1.38 + sizeVariance * 0.48,
+            0.0,
+            length(local)
+          );
+          float particleAlpha =
+            (texMask * 0.32 + softGlow * 0.12) *
+            life *
+            (0.34 + centerReveal * 0.66) *
+            u_reeanaAuraIntensity *
+            (0.08 + u_reeanaAuraPulse * 0.04);
+          vec3 particleColor = mix(
+            mix(
+              vec3(0.12, 0.14, 0.92),
+              vec3(0.02, 0.0, 0.22),
+              clamp(u_reeanaAuraDarkEnergy, 0.0, 1.0)
+            ),
+            mix(
+              vec3(1.0, 0.18, 0.82),
+              vec3(0.66, 0.04, 1.0),
+              clamp(u_reeanaAuraDarkEnergy, 0.0, 1.0)
+            ),
+            clamp((1.0 - risePhase) * 0.84 + progress * 0.28, 0.0, 1.0)
+          );
+          particleColor = mix(
+            particleColor,
+            vec3(1.0, 0.74, 0.92),
+            texMask * 0.28 + softGlow * 0.16
+          );
+          particleColorAccum += particleColor * particleAlpha;
+          particleAlphaAccum += particleAlpha;
+        }
+        particleAlphaAccum = clamp(particleAlphaAccum, 0.0, 0.54);
+        accumPremul += particleColorAccum * (1.0 - accumAlpha);
+        accumAlpha += particleAlphaAccum * (1.0 - accumAlpha);
+
+        float sparkAlphaAccum = 0.0;
+        vec3 sparkColorAccum = vec3(0.0);
+        float sparkBudget = mix(
+          0.0,
+          16.0,
+          clamp(u_reeanaSparkMetricsA.x / 10.0, 0.0, 1.0)
+        );
+        for (int i = 0; i < 18; i++) {
+          float fi = float(i);
+          if (fi > sparkBudget) {
+            continue;
+          }
+          float seed = hash(vec2(90.2 + fi * 2.7, 11.6 + fi * 0.8));
+          float risePhase =
+            fract(
+              1.0 -
+                u_time *
+                  (0.36 + sparkSpeed / 520.0 + seed * sparkSpeedVariance * 0.4) -
+                fi * 0.07
+            );
+          float life = clamp(
+            1.0 -
+              risePhase * mix(0.46, 1.0, clamp(sparkDeathSpeed * 60.0, 0.0, 1.0)),
+            0.0,
+            1.0
+          );
+          float sweep =
+            mix(-0.34, 0.34, seed) *
+            (0.2 + risePhase * 0.88 + angleVariance * 0.24);
+          vec2 sparkPos = u_reeanaAuraOrigin +
+            vec2(
+              (sweep + sin(fi * 1.7 + u_time * 3.4) * 0.04) * auraShell.x,
+              auraShell.y *
+                (0.48 - risePhase * mix(0.4, 1.82, clamp(sparkSpeed / 460.0, 0.0, 1.0)))
+            );
+          float sparkRadius =
+            sparkSize *
+            (0.58 + seed * sparkSizeVariance * 1.4);
+          float sparkGlow = smoothstep(
+            sparkRadius * 2.8,
+            0.0,
+            distance(frag, sparkPos)
+          );
+          vec2 heartLocal = (frag - sparkPos) / max(3.0, sparkRadius * 1.2);
+          vec2 heartUv = heartLocal * 0.5 + 0.5;
+          float heartTex = 0.0;
+          if (
+            heartUv.x >= 0.0 &&
+            heartUv.x <= 1.0 &&
+            heartUv.y >= 0.0 &&
+            heartUv.y <= 1.0
+          ) {
+            heartTex = max(
+              heartMask(heartLocal),
+              texture2D(u_reeanaHeartTexture, heartUv).a
+            );
+          }
+          float sparkAlpha =
+            (sparkGlow * 0.5 + heartTex * 0.26) *
+            life *
+            centerReveal *
+            (0.004 + progress * 0.012) *
+            u_reeanaAuraIntensity;
+          vec3 sparkColor = mix(
+            mix(
+              vec3(1.0, 0.34, 0.82),
+              vec3(0.18, 0.0, 0.62),
+              clamp(u_reeanaAuraDarkEnergy, 0.0, 1.0)
+            ),
+            mix(
+              vec3(1.0, 0.84, 0.94),
+              vec3(0.88, 0.48, 1.0),
+              clamp(u_reeanaAuraDarkEnergy, 0.0, 1.0)
+            ),
+            seed * 0.44 + risePhase * 0.24
+          );
+          sparkColorAccum += sparkColor * sparkAlpha;
+          sparkAlphaAccum += sparkAlpha;
+        }
+        sparkAlphaAccum = clamp(sparkAlphaAccum, 0.0, 0.24);
+        accumPremul += sparkColorAccum * (1.0 - accumAlpha);
+        accumAlpha += sparkAlphaAccum * (1.0 - accumAlpha);
+      }
+
+      if (u_lightningCharge > 0.001) {
+        vec2 stormRel = (frag - u_stormFocus) / vec2(240.0, 132.0);
+        float stormRadius = length(stormRel);
+        float stormCloud =
+          fbm(stormRel * vec2(2.3, 1.8) + vec2(u_time * 0.22, -u_time * 0.17));
+        float stormSwirl =
+          fbm(stormRel * vec2(4.6, 3.2) - vec2(u_time * 0.34, u_time * 0.28));
+        float boil = smoothstep(
+          1.12,
+          0.18,
+          stormRadius + stormCloud * 0.26 - stormSwirl * 0.18
+        );
+        float skyMask =
+          1.0 - smoothstep(u_floorTop - 18.0, u_floorTop + 14.0, frag.y);
+        float funnel = smoothstep(
+          118.0,
+          0.0,
+          abs(frag.x - mix(u_stormFocus.x, u_lightningCenter.x, 0.78))
+        ) *
+          smoothstep(u_stormFocus.y - 8.0, u_stormFocus.y + 170.0, frag.y) *
+          (1.0 - smoothstep(u_stormFocus.y + 230.0, u_floorTop + 8.0, frag.y));
+        float chargeDark = clamp(
+          (skyMask * 0.04 + boil * 0.16 + funnel * 0.12) * u_lightningCharge,
+          0.0,
+          0.36
+        );
+        vec3 chargeDarkColor = mix(
+          vec3(0.01, 0.02, 0.05),
+          vec3(0.03, 0.06, 0.14),
+          clamp(stormCloud * 0.7 + boil * 0.4, 0.0, 1.0)
+        );
+        accumPremul += chargeDarkColor * chargeDark * (1.0 - accumAlpha);
+        accumAlpha += chargeDark * (1.0 - accumAlpha);
+
+        float stormRim = smoothstep(0.88, 0.22, stormRadius) *
+          (0.5 + sin(stormCloud * 8.0 + u_time * 6.0) * 0.5);
+        float chargeGlow = clamp(
+          (stormRim * 0.18 + funnel * 0.1) * u_lightningCharge,
+          0.0,
+          0.28
+        );
+        vec3 chargeColor = mix(
+          vec3(0.18, 0.34, 0.76),
+          vec3(0.72, 0.88, 1.0),
+          clamp(stormSwirl * 0.65 + funnel * 0.3, 0.0, 1.0)
+        );
+        accumPremul += chargeColor * chargeGlow * (1.0 - accumAlpha);
+        accumAlpha += chargeGlow * (1.0 - accumAlpha);
+      }
+
+      if (u_lightningActive > 0.5) {
+        float centerDist = distance(frag, u_lightningCenter);
+        float impactFlash = smoothstep(
+          300.0 + u_lightningIntensity * 54.0,
+          0.0,
+          centerDist
+        ) * u_lightningAlpha;
+        float edge = 1.0 - clamp(
+          min(
+            min(screenUv.x, 1.0 - screenUv.x),
+            min(screenUv.y, 1.0 - screenUv.y)
+          ) * 2.4,
+          0.0,
+          1.0
+        );
+        float stormNoise = fbm(
+          screenUv * vec2(7.6, 5.3) + vec2(u_time * 0.26, -u_time * 0.18)
+        );
+        float branchMask = clamp(
+          lightningGlow * 0.44 + lightningCore * 1.12 + lightningHalo * 0.18,
+          0.0,
+          1.0
+        );
+
+        float shadowAlpha = clamp(
+          (0.44 + u_lightningIntensity * 0.12 + edge * 0.18 + stormNoise * 0.1) *
+            u_lightningAlpha *
+            (1.0 - branchMask * 0.66),
+          0.0,
+          0.92
+        );
+        vec3 shadowColor = mix(
+          vec3(0.0, 0.01, 0.03),
+          vec3(0.02, 0.04, 0.08),
+          clamp(stormNoise * 0.55 + edge * 0.25, 0.0, 1.0)
+        );
+        accumPremul += shadowColor * shadowAlpha * (1.0 - accumAlpha);
+        accumAlpha += shadowAlpha * (1.0 - accumAlpha);
+
+        float veinAlpha = clamp(
+          lightningHalo * 0.14 + lightningGlow * 0.16,
+          0.0,
+          0.32
+        ) * u_lightningAlpha;
+        vec3 veinColor = mix(
+          vec3(0.12, 0.24, 0.56),
+          vec3(0.36, 0.62, 0.96),
+          clamp(lightningGlow * 0.72 + stormNoise * 0.22, 0.0, 1.0)
+        );
+        accumPremul += veinColor * veinAlpha * (1.0 - accumAlpha);
+        accumAlpha += veinAlpha * (1.0 - accumAlpha);
+
+        float flashAlpha = clamp(
+          lightningGlow * 0.48 +
+            lightningCore * 0.92 +
+            lightningHalo * 0.08 +
+            impactFlash * 0.34,
+          0.0,
+          0.98
+        );
+        vec3 flashColor = mix(
+          vec3(0.46, 0.72, 0.995),
+          vec3(0.995, 0.998, 1.0),
+          clamp(
+            lightningCore * 0.94 + impactFlash * 0.66 + lightningHalo * 0.26,
+            0.0,
+            1.0
+          )
+        );
+        accumPremul += flashColor * flashAlpha * (1.0 - accumAlpha);
+        accumAlpha += flashAlpha * (1.0 - accumAlpha);
+      }
+
+      if (u_lightningAfterimage > 0.001) {
+        float edge = 1.0 - clamp(
+          min(
+            min(screenUv.x, 1.0 - screenUv.x),
+            min(screenUv.y, 1.0 - screenUv.y)
+          ) * 2.4,
+          0.0,
+          1.0
+        );
+        float shadowEcho = clamp(
+          (0.09 + edge * 0.08 + lightningHalo * 0.12) * u_lightningAfterimage,
+          0.0,
+          0.34
+        );
+        accumPremul += vec3(0.01, 0.02, 0.06) * shadowEcho * (1.0 - accumAlpha);
+        accumAlpha += shadowEcho * (1.0 - accumAlpha);
+
+        float ghostAlpha = clamp(
+          (lightningGlow * 0.14 + lightningHalo * 0.08) * u_lightningAfterimage,
+          0.0,
+          0.18
+        );
+        vec3 ghostColor = mix(
+          vec3(0.12, 0.2, 0.42),
+          vec3(0.44, 0.68, 0.96),
+          clamp(lightningGlow * 0.62 + lightningCore * 0.18, 0.0, 1.0)
+        );
+        accumPremul += ghostColor * ghostAlpha * (1.0 - accumAlpha);
+        accumAlpha += ghostAlpha * (1.0 - accumAlpha);
+      }
+
+      vec3 finalColor =
+        accumAlpha > 0.0001 ? accumPremul / accumAlpha : vec3(0.0);
+      gl_FragColor = vec4(finalColor, accumAlpha);
+    }
+  `;
 
   const FILES = {
     mageIdle: "./assets/game/mage/64X128_Idle_Free.png",
@@ -67,6 +906,11 @@
     mageCreditsDanceHop:
       "./assets/game/mage/mage-credits-dance-hop.png",
     mageSkyfallCutIn: "./assets/game/cutins/mage-skyfall-cutin.png",
+    reeanaGradientParticle: "./assets/game/vfx/reeana-gradient-particle.png",
+    reeanaThickGradientParticle:
+      "./assets/game/vfx/reeana-thick-gradient-particle.png",
+    reeanaFlameParticle: "./assets/game/vfx/reeana-flame-particle.png",
+    reeanaHeartParticle: "./assets/game/vfx/reeana-heart-particle.png",
     mageDialogueClosed: "./assets/game/cutins/mage-dialogue-closed.png",
     mageDialogueOpen: "./assets/game/cutins/mage-dialogue-open.png",
     mageDialogueReaction: "./assets/game/cutins/mage-dialogue-reaction.png",
@@ -423,6 +1267,21 @@
     return 1 - Math.pow(1 - clamp(t, 0, 1), 3);
   }
 
+  function smoothStepRange(start, end, value) {
+    const ratio = clamp((value - start) / Math.max(0.0001, end - start), 0, 1);
+    return ratio * ratio * (3 - 2 * ratio);
+  }
+
+  function easedPulse(value, center, halfWidth) {
+    const ratio = clamp(
+      Math.abs(value - center) / Math.max(0.0001, halfWidth),
+      0,
+      1,
+    );
+    const falloff = ratio * ratio * (3 - 2 * ratio);
+    return 1 - falloff;
+  }
+
   function sample(list) {
     return list[Math.floor(Math.random() * list.length)];
   }
@@ -434,6 +1293,26 @@
   function normalize(x, y) {
     const length = Math.hypot(x, y) || 1;
     return { x: x / length, y: y / length };
+  }
+
+  function readStoredBoolean(key, fallback) {
+    try {
+      const raw = window.localStorage.getItem(key);
+      if (raw === null) {
+        return fallback;
+      }
+      return raw === "1";
+    } catch (_error) {
+      return fallback;
+    }
+  }
+
+  function writeStoredBoolean(key, value) {
+    try {
+      window.localStorage.setItem(key, value ? "1" : "0");
+    } catch (_error) {
+      // Ignore persistence failures in restricted browser modes.
+    }
   }
 
   function toRgba(color, alpha) {
@@ -732,7 +1611,10 @@
       specialPresentation: {
         portrait: FILES.mageSkyfallCutIn,
         corner: "left",
-        duration: 1.02,
+        duration: 1.04,
+        impactDelay: 1.56,
+        leadInShake: 0.24,
+        impactShake: 1.14,
         title: "Skyfall Strike",
         subtitle: "Moon Mage",
         accentColor: "#74caff",
@@ -793,11 +1675,21 @@
   };
 
   const bootParams = new URLSearchParams(window.location.search);
+  const bootGlEffectsParam = bootParams.get("gl") ?? bootParams.get("fog");
   const bootSelectedClass = CLASS_DEFS[bootParams.get("hero")]
     ? bootParams.get("hero")
     : "vanguard";
   const bootPhase = bootParams.get("phase") === "select" ? "select" : "intro";
   const bootDebugState = bootParams.get("debug") || "";
+  const bootGlEffectsEnabled =
+    bootGlEffectsParam === "0"
+      ? false
+      : bootGlEffectsParam === "1"
+        ? true
+        : readStoredBoolean(
+            STORAGE_KEYS.glEffectsEnabled,
+            readStoredBoolean(STORAGE_KEYS.legacyFogEnabled, true),
+          );
 
   const ENEMY_DEFS = {
     raider: {
@@ -1634,7 +2526,13 @@
     specialLatch: false,
     transformLatch: false,
     cameraShake: 0,
+    uiShake: 0,
     assetsReady: false,
+    visuals: {
+      glEffectsEnabled: bootGlEffectsEnabled,
+      webglSupported: false,
+      webglReady: false,
+    },
     audio: {
       unlocked: false,
       active: new Set(),
@@ -1648,6 +2546,41 @@
     },
   };
 
+  function syncGlEffectsToggleUi() {
+    if (!fogToggleButton) {
+      return;
+    }
+
+    const available = state.visuals.webglReady;
+    const active = available && state.visuals.glEffectsEnabled;
+    fogToggleButton.disabled = !available;
+    fogToggleButton.setAttribute("aria-pressed", active ? "true" : "false");
+    fogToggleButton.textContent = !available
+      ? "GL FX N/A"
+      : active
+        ? "GL FX On"
+        : "GL FX Off";
+  }
+
+  function setGlEffectsEnabled(nextEnabled, options = {}) {
+    state.visuals.glEffectsEnabled = Boolean(nextEnabled);
+    if (options.persist !== false) {
+      writeStoredBoolean(
+        STORAGE_KEYS.glEffectsEnabled,
+        state.visuals.glEffectsEnabled,
+      );
+    }
+    if (!state.visuals.glEffectsEnabled) {
+      clearFogCanvas();
+    }
+    syncGlEffectsToggleUi();
+  }
+
+  function syncUiShake(x = 0, y = 0) {
+    appShell.style.setProperty("--ui-shake-x", `${x.toFixed(2)}px`);
+    appShell.style.setProperty("--ui-shake-y", `${y.toFixed(2)}px`);
+  }
+
   function syncUiState() {
     appShell.dataset.phase = state.phase;
     introModal.hidden = state.phase !== "intro";
@@ -1659,6 +2592,7 @@
       "aria-hidden",
       state.phase === "intro" || state.phase === "select" ? "false" : "true",
     );
+    syncGlEffectsToggleUi();
   }
 
   function setPhase(nextPhase) {
@@ -1688,9 +2622,11 @@
     state.spawnRemaining = 0;
     state.spawnTimer = 0;
     state.cameraShake = 0;
+    state.uiShake = 0;
     state.jumpLatch = false;
     state.specialLatch = false;
     state.transformLatch = false;
+    syncUiShake();
     Object.keys(state.input).forEach((key) => setInput(key, false));
     hideOverlay();
     updateHud();
@@ -1838,6 +2774,10 @@
       }
     });
     sources.add(FILES.arrow32);
+    sources.add(FILES.reeanaGradientParticle);
+    sources.add(FILES.reeanaThickGradientParticle);
+    sources.add(FILES.reeanaFlameParticle);
+    sources.add(FILES.reeanaHeartParticle);
     return [...sources];
   }
 
@@ -2437,6 +3377,13 @@
       sceneTintAlpha: presentation.sceneTintAlpha ?? 0,
       sceneToneColor: presentation.sceneToneColor || presentation.accentColor || "#ffffff",
       sceneToneAlpha: presentation.sceneToneAlpha ?? 0,
+      impactDelay: clamp(
+        presentation.impactDelay ?? 0,
+        0,
+        presentation.duration || 0.72,
+      ),
+      leadInShake: presentation.leadInShake ?? 0,
+      impactShake: presentation.impactShake ?? 0,
       portraitClip: presentation.portraitClip !== false,
       portraitScreenHeightRatio: presentation.portraitScreenHeightRatio || 0,
       portraitScreenHeightMin: presentation.portraitScreenHeightMin || 0,
@@ -4094,6 +5041,113 @@
     }
 
     if (
+      debugState === "mage-skyfall" ||
+      debugState === "mage-skyfall-charge" ||
+      debugState === "mage-skyfall-impact"
+    ) {
+      resetRun("mage");
+      state.effects = state.effects.filter((effect) => effect.type !== "banner");
+      hideOverlay();
+
+      if (!state.player || !isRailStage() || !state.stage) {
+        return;
+      }
+
+      state.player.x = 6;
+      state.player.y = lerp(state.stage.laneMin, state.stage.laneMax, 0.54);
+      state.player.vx = 0;
+      state.player.vy = 0;
+      state.player.facing = { x: 1, y: 0 };
+      state.stage.spawnTimer = Infinity;
+      const clusterX = state.player.x + 2.55;
+      const clusterY = state.player.y + 0.04;
+      const previewEnemies = [
+        { key: "raider", x: clusterX - 0.18, y: clusterY - 0.28 },
+        { key: "scout", x: clusterX + 0.36, y: clusterY + 0.12 },
+        { key: "brute", x: clusterX + 0.72, y: clusterY - 0.08 },
+        { key: "raider", x: clusterX + 0.16, y: clusterY + 0.34 },
+      ].map((spec) =>
+        createEnemy(
+          spec.key,
+          clampWorldX(spec.x),
+          clampWorldY(spec.y),
+        ),
+      );
+      previewEnemies.forEach((enemy) => {
+        enemy.attackCooldown = Infinity;
+        enemy.specialCooldown = Infinity;
+        enemy.vx = 0;
+        enemy.vy = 0;
+        enemy.facing = { x: -1, y: 0 };
+      });
+      state.enemies = previewEnemies;
+      state.stage.cameraX = clamp(
+        clusterX - state.stage.visibleWidth * 0.46,
+        0,
+        state.stage.length,
+      );
+      castMageSpecialAttack(1);
+      if (debugState === "mage-skyfall") {
+        updateHud();
+        return;
+      }
+
+      if (debugState === "mage-skyfall-charge") {
+        state.effects = state.effects.filter(
+          (effect) => effect.type !== "specialCutIn",
+        );
+        const lightningEffect = state.effects.find(
+          (effect) => effect.type === "lightningMark",
+        );
+        if (lightningEffect) {
+          lightningEffect.age = Math.min(
+            lightningEffect.delay - 0.12,
+            Math.max(
+              lightningEffect.cutInDuration + 0.24,
+              lightningEffect.delay * 0.82,
+            ),
+          );
+          state.uiShake = Math.max(state.uiShake, 0.12);
+          state.cameraShake = Math.max(state.cameraShake, 0.04);
+        }
+        updateHud();
+        return;
+      }
+
+      state.effects = state.effects.filter(
+        (effect) => effect.type !== "specialCutIn" && effect.type !== "castCircle",
+      );
+      const lightningEffect = state.effects.find(
+        (effect) => effect.type === "lightningMark",
+      );
+      if (lightningEffect) {
+        const struckEnemies = collectEnemiesInCircle(
+          lightningEffect.x,
+          lightningEffect.y,
+          lightningEffect.radius,
+        );
+        lightningEffect.triggered = true;
+        lightningEffect.age = lightningEffect.delay + 0.02;
+        lightningEffect.explosionAge = 0.08;
+        lightningEffect.chainTargets = struckEnemies.map((hit, index) => ({
+          x: hit.enemy.x,
+          y: hit.enemy.y,
+          seed: lightningEffect.seed + index * 0.58 + Math.random() * 0.21,
+        }));
+        state.cameraShake = Math.max(
+          state.cameraShake,
+          0.22 * (lightningEffect.intensity || 1),
+        );
+        state.uiShake = Math.max(
+          state.uiShake,
+          lightningEffect.uiShake || 0.64 * (lightningEffect.intensity || 1),
+        );
+      }
+      updateHud();
+      return;
+    }
+
+    if (
       debugState !== "reeana-charge" &&
       debugState !== "reeana-charge-nocutin"
     ) {
@@ -4157,9 +5211,11 @@
     state.particles = [];
     state.score = 0;
     state.cameraShake = 0;
+    state.uiShake = 0;
     state.jumpLatch = false;
     state.specialLatch = false;
     state.transformLatch = false;
+    syncUiShake();
     state.wave = 1;
     state.spawnRemaining = 0;
     state.spawnTimer = state.stage.spawnTimer;
@@ -5594,20 +6650,38 @@
     const damageScale = getPlayerDamageScale(player);
     const cooldownScale = getPlayerCooldownScale(player);
     const center = findClusterCenter();
+    const presentation = def.specialPresentation || null;
+    const baseStrikeDelay = lerp(0.42, 0.22, power);
+    const strikeDelay = presentation
+      ? Math.max(
+          baseStrikeDelay,
+          clamp(
+            presentation.impactDelay ?? presentation.duration * 0.74,
+            0,
+            presentation.duration || baseStrikeDelay,
+          ),
+        )
+      : baseStrikeDelay;
 
-    triggerSpecialPresentation(def.specialPresentation);
+    triggerSpecialPresentation(presentation);
     playActorAnimation(player, defaultAnimationState(player), {
       lock: true,
-      duration: 0.5,
+      duration: Math.max(0.5, strikeDelay + 0.24),
     });
+    player.invuln = Math.max(player.invuln, strikeDelay + 0.12);
+    player.flash = Math.max(player.flash, 0.16);
     player.specialReadyAnnounced = false;
 
     state.effects.push({
       type: "lightningMark",
       x: clampWorldX(center.x),
       y: clampWorldY(center.y),
+      sourceX: player.x,
+      sourceY: player.y,
       age: 0,
-      delay: lerp(0.42, 0.22, power),
+      delay: strikeDelay,
+      cutInDuration: presentation?.duration || 0,
+      afterimageDuration: 0.88,
       radius: def.abilities.specialRadius * lerp(0.9, 1.28, power),
       damage: Math.round(
         def.abilities.specialDamage * lerp(0.9, 1.55, power) * damageScale,
@@ -5615,6 +6689,8 @@
       color: def.render.effectColor,
       seed: Math.random() * Math.PI * 2,
       intensity: lerp(1.35, 2.55, power),
+      uiShake:
+        (presentation?.impactShake ?? 0.64) * lerp(0.86, 1.08, power),
       triggered: false,
     });
     state.effects.push({
@@ -5622,7 +6698,7 @@
       x: player.x,
       y: player.y,
       age: 0,
-      duration: lerp(0.36, 0.62, power),
+      duration: Math.max(lerp(0.36, 0.62, power), strikeDelay * 0.92),
       color: def.render.effectColor,
     });
     player.specialCooldown = def.stats.specialCooldown * cooldownScale;
@@ -7001,6 +8077,45 @@
         continue;
       }
 
+      if (effect.type === "specialCutIn") {
+        if (effect.impactDelay > 0 && effect.leadInShake > 0) {
+          const leadWindow = 0.18;
+          const anticipation = clamp(
+            (effect.age - Math.max(0, effect.impactDelay - leadWindow)) /
+              leadWindow,
+            0,
+            1,
+          );
+          if (anticipation > 0 && effect.age < effect.impactDelay) {
+            state.uiShake = Math.max(
+              state.uiShake,
+              effect.leadInShake * anticipation,
+            );
+          }
+        }
+        continue;
+      }
+
+      if (effect.type === "lightningMark" && !effect.triggered) {
+        const stormRatio = getLightningStormChargeRatio(effect);
+        if (stormRatio > 0) {
+          state.uiShake = Math.max(
+            state.uiShake,
+            0.05 + stormRatio * 0.18 * (effect.intensity || 1) * 0.3,
+          );
+          state.cameraShake = Math.max(
+            state.cameraShake,
+            stormRatio * 0.04 * (effect.intensity || 1),
+          );
+          if (state.player?.defKey === "mage" && !state.player.dying) {
+            state.player.flash = Math.max(
+              state.player.flash,
+              0.04 + stormRatio * 0.18,
+            );
+          }
+        }
+      }
+
       if (
         effect.type === "volleyMark" &&
         !effect.triggered &&
@@ -7067,9 +8182,13 @@
           spawnParticles(target.x, target.y, "#eef7ff", 2, 1.4);
           spawnParticles(target.x, target.y, effect.color, 2, 1.2);
         });
+        state.uiShake = Math.max(
+          state.uiShake,
+          effect.uiShake || 0.64 * (effect.intensity || 1),
+        );
         state.cameraShake = Math.max(
           state.cameraShake,
-          0.22 * (effect.intensity || 1),
+          0.26 * (effect.intensity || 1),
         );
       }
 
@@ -7101,7 +8220,7 @@
         return effect.age <= effect.delay + 0.34;
       }
       if (effect.type === "lightningMark") {
-        return effect.age <= effect.delay + 0.42;
+        return effect.age <= effect.delay + (effect.afterimageDuration || 0.42);
       }
       return effect.age <= effect.duration;
     });
@@ -7207,6 +8326,7 @@
     ctx.imageSmoothingEnabled = false;
     state.viewport.width = rect.width;
     state.viewport.height = rect.height;
+    resizeFogCanvas();
     renderSelectionPreviews();
   }
 
@@ -7910,6 +9030,832 @@
     context.imageSmoothingEnabled = false;
 
     return { width: rect.width, height: rect.height };
+  }
+
+  function createGlShader(gl, type, source) {
+    const shader = gl.createShader(type);
+    if (!shader) {
+      return null;
+    }
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+      return shader;
+    }
+    console.error(gl.getShaderInfoLog(shader) || "Failed to compile shader.");
+    gl.deleteShader(shader);
+    return null;
+  }
+
+  function createGlProgram(gl, vertexSource, fragmentSource) {
+    const vertexShader = createGlShader(gl, gl.VERTEX_SHADER, vertexSource);
+    const fragmentShader = createGlShader(gl, gl.FRAGMENT_SHADER, fragmentSource);
+    if (!vertexShader || !fragmentShader) {
+      if (vertexShader) {
+        gl.deleteShader(vertexShader);
+      }
+      if (fragmentShader) {
+        gl.deleteShader(fragmentShader);
+      }
+      return null;
+    }
+
+    const program = gl.createProgram();
+    if (!program) {
+      gl.deleteShader(vertexShader);
+      gl.deleteShader(fragmentShader);
+      return null;
+    }
+
+    gl.attachShader(program, vertexShader);
+    gl.attachShader(program, fragmentShader);
+    gl.linkProgram(program);
+    gl.deleteShader(vertexShader);
+    gl.deleteShader(fragmentShader);
+    if (gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      return program;
+    }
+
+    console.error(gl.getProgramInfoLog(program) || "Failed to link program.");
+    gl.deleteProgram(program);
+    return null;
+  }
+
+  function createGlPlaceholderTexture(gl) {
+    const texture = gl.createTexture();
+    if (!texture) {
+      return null;
+    }
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RGBA,
+      1,
+      1,
+      0,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      new Uint8Array([255, 255, 255, 255]),
+    );
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    return texture;
+  }
+
+  function uploadGlTextureImage(gl, texture, image) {
+    if (!gl || !texture || !image) {
+      return;
+    }
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+  }
+
+  function initFogTextures(gl) {
+    if (!gl) {
+      return;
+    }
+
+    if (!fogRenderer.textures.reeanaGradient) {
+      fogRenderer.textures.reeanaGradient = createGlPlaceholderTexture(gl);
+    }
+    if (!fogRenderer.textures.reeanaThickGradient) {
+      fogRenderer.textures.reeanaThickGradient = createGlPlaceholderTexture(gl);
+    }
+    if (!fogRenderer.textures.reeanaFlame) {
+      fogRenderer.textures.reeanaFlame = createGlPlaceholderTexture(gl);
+    }
+    if (!fogRenderer.textures.reeanaHeart) {
+      fogRenderer.textures.reeanaHeart = createGlPlaceholderTexture(gl);
+    }
+    if (
+      !fogRenderer.textures.reeanaGradient ||
+      !fogRenderer.textures.reeanaThickGradient ||
+      !fogRenderer.textures.reeanaFlame ||
+      !fogRenderer.textures.reeanaHeart
+    ) {
+      return;
+    }
+
+    const cachedGradientImage = imageCache.get(FILES.reeanaGradientParticle);
+    const cachedThickGradientImage = imageCache.get(
+      FILES.reeanaThickGradientParticle,
+    );
+    const cachedFlameImage = imageCache.get(FILES.reeanaFlameParticle);
+    const cachedHeartImage = imageCache.get(FILES.reeanaHeartParticle);
+    if (cachedGradientImage) {
+      uploadGlTextureImage(
+        gl,
+        fogRenderer.textures.reeanaGradient,
+        cachedGradientImage,
+      );
+    }
+    if (cachedThickGradientImage) {
+      uploadGlTextureImage(
+        gl,
+        fogRenderer.textures.reeanaThickGradient,
+        cachedThickGradientImage,
+      );
+    }
+    if (cachedFlameImage) {
+      uploadGlTextureImage(gl, fogRenderer.textures.reeanaFlame, cachedFlameImage);
+    }
+    if (cachedHeartImage) {
+      uploadGlTextureImage(gl, fogRenderer.textures.reeanaHeart, cachedHeartImage);
+    }
+    if (
+      cachedGradientImage &&
+      cachedThickGradientImage &&
+      cachedFlameImage &&
+      cachedHeartImage
+    ) {
+      return;
+    }
+
+    if (!cachedGradientImage && !fogRenderer.textures.reeanaGradientRequested) {
+      fogRenderer.textures.reeanaGradientRequested = true;
+      const image = new Image();
+      image.onload = () => {
+        uploadGlTextureImage(gl, fogRenderer.textures.reeanaGradient, image);
+      };
+      image.src = FILES.reeanaGradientParticle;
+    }
+    if (
+      !cachedThickGradientImage &&
+      !fogRenderer.textures.reeanaThickGradientRequested
+    ) {
+      fogRenderer.textures.reeanaThickGradientRequested = true;
+      const image = new Image();
+      image.onload = () => {
+        uploadGlTextureImage(
+          gl,
+          fogRenderer.textures.reeanaThickGradient,
+          image,
+        );
+      };
+      image.src = FILES.reeanaThickGradientParticle;
+    }
+    if (!cachedFlameImage && !fogRenderer.textures.reeanaFlameRequested) {
+      fogRenderer.textures.reeanaFlameRequested = true;
+      const image = new Image();
+      image.onload = () => {
+        uploadGlTextureImage(gl, fogRenderer.textures.reeanaFlame, image);
+      };
+      image.src = FILES.reeanaFlameParticle;
+    }
+    if (!cachedHeartImage && !fogRenderer.textures.reeanaHeartRequested) {
+      fogRenderer.textures.reeanaHeartRequested = true;
+      const image = new Image();
+      image.onload = () => {
+        uploadGlTextureImage(gl, fogRenderer.textures.reeanaHeart, image);
+      };
+      image.src = FILES.reeanaHeartParticle;
+    }
+  }
+
+  function clearFogCanvas() {
+    const gl = fogRenderer.gl;
+    if (!gl) {
+      return;
+    }
+    gl.viewport(0, 0, fogCanvas.width || 1, fogCanvas.height || 1);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+  }
+
+  function resizeFogCanvas() {
+    const gl = fogRenderer.gl;
+    if (!gl || !fogCanvas) {
+      return;
+    }
+
+    const rect = fogCanvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) {
+      return;
+    }
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const width = Math.round(rect.width * dpr);
+    const height = Math.round(rect.height * dpr);
+    if (fogCanvas.width !== width || fogCanvas.height !== height) {
+      fogCanvas.width = width;
+      fogCanvas.height = height;
+    }
+    gl.viewport(0, 0, width, height);
+  }
+
+  function initFogRenderer() {
+    if (!fogCanvas) {
+      return;
+    }
+
+    const gl =
+      fogRenderer.gl ||
+      fogCanvas.getContext("webgl", {
+        alpha: true,
+        antialias: true,
+        depth: false,
+        stencil: false,
+        preserveDrawingBuffer: false,
+        premultipliedAlpha: true,
+      }) ||
+      fogCanvas.getContext("experimental-webgl", {
+        alpha: true,
+        antialias: true,
+        depth: false,
+        stencil: false,
+        preserveDrawingBuffer: false,
+        premultipliedAlpha: true,
+      });
+
+    if (!gl) {
+      state.visuals.webglSupported = false;
+      state.visuals.webglReady = false;
+      syncGlEffectsToggleUi();
+      return;
+    }
+
+    const program = createGlProgram(gl, FOG_VERTEX_SHADER, FOG_FRAGMENT_SHADER);
+    if (!program) {
+      state.visuals.webglSupported = true;
+      state.visuals.webglReady = false;
+      syncGlEffectsToggleUi();
+      return;
+    }
+
+    const buffer = gl.createBuffer();
+    if (!buffer) {
+      gl.deleteProgram(program);
+      state.visuals.webglSupported = true;
+      state.visuals.webglReady = false;
+      syncGlEffectsToggleUi();
+      return;
+    }
+
+    const particleProgram = createGlProgram(
+      gl,
+      AURA_PARTICLE_VERTEX_SHADER,
+      AURA_PARTICLE_FRAGMENT_SHADER,
+    );
+    const particleBuffer = particleProgram ? gl.createBuffer() : null;
+    if (particleProgram && !particleBuffer) {
+      gl.deleteProgram(particleProgram);
+    }
+
+    fogRenderer.gl = gl;
+    fogRenderer.program = program;
+    fogRenderer.buffer = buffer;
+    fogRenderer.attribs = {
+      position: gl.getAttribLocation(program, "a_position"),
+    };
+    fogRenderer.uniforms = {
+      resolution: gl.getUniformLocation(program, "u_resolution"),
+      time: gl.getUniformLocation(program, "u_time"),
+      floorTop: gl.getUniformLocation(program, "u_floorTop"),
+      floorBottom: gl.getUniformLocation(program, "u_floorBottom"),
+      marginLeft: gl.getUniformLocation(program, "u_marginLeft"),
+      pixelsPerUnit: gl.getUniformLocation(program, "u_pixelsPerUnit"),
+      cameraX: gl.getUniformLocation(program, "u_cameraX"),
+      laneMin: gl.getUniformLocation(program, "u_laneMin"),
+      laneMax: gl.getUniformLocation(program, "u_laneMax"),
+      shakeOffset: gl.getUniformLocation(program, "u_shakeOffset"),
+      actorCount: gl.getUniformLocation(program, "u_actorCount"),
+      actorData: gl.getUniformLocation(program, "u_actorData[0]"),
+      disturbanceCount: gl.getUniformLocation(program, "u_disturbanceCount"),
+      disturbanceData: gl.getUniformLocation(program, "u_disturbanceData[0]"),
+      lightningActive: gl.getUniformLocation(program, "u_lightningActive"),
+      lightningAlpha: gl.getUniformLocation(program, "u_lightningAlpha"),
+      lightningAfterimage: gl.getUniformLocation(program, "u_lightningAfterimage"),
+      lightningCharge: gl.getUniformLocation(program, "u_lightningCharge"),
+      lightningIntensity: gl.getUniformLocation(program, "u_lightningIntensity"),
+      lightningCenter: gl.getUniformLocation(program, "u_lightningCenter"),
+      stormFocus: gl.getUniformLocation(program, "u_stormFocus"),
+      reeanaAuraActive: gl.getUniformLocation(program, "u_reeanaAuraActive"),
+      reeanaAuraIntensity: gl.getUniformLocation(program, "u_reeanaAuraIntensity"),
+      reeanaAuraPulse: gl.getUniformLocation(program, "u_reeanaAuraPulse"),
+      reeanaAuraProgress: gl.getUniformLocation(program, "u_reeanaAuraProgress"),
+      reeanaAuraDarkEnergy: gl.getUniformLocation(program, "u_reeanaAuraDarkEnergy"),
+      reeanaAuraOrigin: gl.getUniformLocation(program, "u_reeanaAuraOrigin"),
+      reeanaAuraShell: gl.getUniformLocation(program, "u_reeanaAuraShell"),
+      reeanaFireMetricsA: gl.getUniformLocation(program, "u_reeanaFireMetricsA"),
+      reeanaFireMetricsB: gl.getUniformLocation(program, "u_reeanaFireMetricsB"),
+      reeanaSparkMetricsA: gl.getUniformLocation(program, "u_reeanaSparkMetricsA"),
+      reeanaSparkMetricsB: gl.getUniformLocation(program, "u_reeanaSparkMetricsB"),
+      reeanaParticleTexture: gl.getUniformLocation(program, "u_reeanaParticleTexture"),
+      reeanaHeartTexture: gl.getUniformLocation(program, "u_reeanaHeartTexture"),
+      lightningSegmentCount: gl.getUniformLocation(
+        program,
+        "u_lightningSegmentCount",
+      ),
+      lightningSegments: gl.getUniformLocation(program, "u_lightningSegments[0]"),
+    };
+    fogRenderer.particleProgram = particleBuffer ? particleProgram : null;
+    fogRenderer.particleBuffer = particleBuffer;
+    fogRenderer.particleAttribs = particleBuffer
+      ? {
+          position: gl.getAttribLocation(particleProgram, "a_position"),
+          size: gl.getAttribLocation(particleProgram, "a_size"),
+          color: gl.getAttribLocation(particleProgram, "a_color"),
+        }
+      : null;
+    fogRenderer.particleUniforms = particleBuffer
+      ? {
+          resolution: gl.getUniformLocation(particleProgram, "u_resolution"),
+          texture: gl.getUniformLocation(particleProgram, "u_texture"),
+        }
+      : null;
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(
+      gl.ARRAY_BUFFER,
+      new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]),
+      gl.STATIC_DRAW,
+    );
+    gl.useProgram(program);
+    gl.enableVertexAttribArray(fogRenderer.attribs.position);
+    gl.vertexAttribPointer(fogRenderer.attribs.position, 2, gl.FLOAT, false, 0, 0);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    initFogTextures(gl);
+
+    state.visuals.webglSupported = true;
+    state.visuals.webglReady = true;
+    resizeFogCanvas();
+    clearFogCanvas();
+    syncGlEffectsToggleUi();
+  }
+
+  function collectFogActors() {
+    const data = new Float32Array(FOG_MAX_ACTORS * 4);
+    if (!state.stage || !state.player || !isRailStage()) {
+      return { count: 0, data };
+    }
+
+    const visibleMinX = state.stage.cameraX - 0.8;
+    const visibleMaxX = state.stage.cameraX + state.stage.visibleWidth + 0.8;
+    const visibleMinY = state.stage.laneMin - 0.35;
+    const visibleMaxY = state.stage.laneMax + 0.35;
+    const actors = [];
+    const maybePushActor = (actor, priority = 1) => {
+      if (
+        !actor ||
+        actor.remove ||
+        actor.dying ||
+        actor.x < visibleMinX ||
+        actor.x > visibleMaxX ||
+        actor.y < visibleMinY ||
+        actor.y > visibleMaxY
+      ) {
+        return;
+      }
+
+      actors.push({
+        actor,
+        priority,
+        distance:
+          state.player && actor !== state.player ? distance(actor, state.player) : 0,
+      });
+    };
+
+    maybePushActor(state.player, 0);
+    state.projectiles.forEach((projectile) => {
+      if (
+        projectile.delay > 0 ||
+        projectile.life <= 0 ||
+        projectile.x < visibleMinX ||
+        projectile.x > visibleMaxX ||
+        projectile.y < visibleMinY ||
+        projectile.y > visibleMaxY
+      ) {
+        return;
+      }
+
+      actors.push({
+        actor: projectile,
+        priority: projectile.owner === "player" ? 0.8 : 0.9,
+        distance:
+          state.player && projectile !== state.player
+            ? distance(projectile, state.player)
+            : 0,
+      });
+    });
+    state.enemies.forEach((enemy) => maybePushActor(enemy, 1));
+    actors.sort((a, b) => a.priority - b.priority || a.distance - b.distance);
+
+    const count = Math.min(actors.length, FOG_MAX_ACTORS);
+    for (let index = 0; index < count; index += 1) {
+      const actor = actors[index].actor;
+      const base = index * 4;
+      data[base] = actor.x;
+      data[base + 1] = actor.y;
+      data[base + 2] = actor.vx || 0;
+      data[base + 3] = actor.vy || 0;
+    }
+
+    return { count, data };
+  }
+
+  function collectFogDisturbances() {
+    const data = new Float32Array(FOG_MAX_DISTURBANCES * 4);
+    if (!state.stage || !state.player || !isRailStage()) {
+      return { count: 0, data };
+    }
+
+    const visibleMinX = state.stage.cameraX - 0.8;
+    const visibleMaxX = state.stage.cameraX + state.stage.visibleWidth + 0.8;
+    const visibleMinY = state.stage.laneMin - 0.35;
+    const visibleMaxY = state.stage.laneMax + 0.35;
+    const disturbances = [];
+    const pushDisturbance = (x, y, radius, intensity, priority = 1) => {
+      if (
+        !Number.isFinite(x) ||
+        !Number.isFinite(y) ||
+        !Number.isFinite(radius) ||
+        !Number.isFinite(intensity) ||
+        intensity <= 0
+      ) {
+        return;
+      }
+
+      const paddedRadius = Math.max(0.14, radius);
+      if (
+        x < visibleMinX - paddedRadius ||
+        x > visibleMaxX + paddedRadius ||
+        y < visibleMinY - paddedRadius ||
+        y > visibleMaxY + paddedRadius
+      ) {
+        return;
+      }
+
+      disturbances.push({
+        x,
+        y,
+        radius: paddedRadius,
+        intensity,
+        priority,
+        distance: Math.hypot(x - state.player.x, y - state.player.y),
+      });
+    };
+
+    state.projectiles.forEach((projectile) => {
+      if (projectile.delay > 0 || projectile.life <= 0) {
+        return;
+      }
+
+      const speed = Math.hypot(projectile.vx || 0, projectile.vy || 0);
+      pushDisturbance(
+        projectile.x,
+        projectile.y,
+        Math.max(
+          0.24,
+          projectile.radius * 5.6 + (projectile.impactScale || projectile.scale || 1) * 0.14,
+        ),
+        clamp(
+          speed * 0.08 +
+            (projectile.kind === "fireStrike"
+              ? 0.35
+              : projectile.kind === "shock"
+                ? 0.28
+                : 0.18),
+          0.16,
+          1.1,
+        ),
+        0.4,
+      );
+    });
+
+    state.enemies.forEach((enemy) => {
+      if (!isReeanaStageOne(enemy) || enemy.remove || enemy.dying) {
+        return;
+      }
+
+      if (enemy.flashStepActive && enemy.flashStepFrom && enemy.flashStepTo) {
+        const ratio = clamp(
+          enemy.flashStepElapsed / Math.max(0.01, enemy.flashStepDuration || 0.52),
+          0,
+          1,
+        );
+        pushDisturbance(
+          lerp(enemy.flashStepFrom.x, enemy.flashStepTo.x, ratio),
+          lerp(enemy.flashStepFrom.y, enemy.flashStepTo.y, ratio),
+          1.32 + Math.sin(ratio * Math.PI) * 0.58,
+          1.08,
+          0.03,
+        );
+        pushDisturbance(
+          (enemy.flashStepFrom.x + enemy.flashStepTo.x) * 0.5,
+          (enemy.flashStepFrom.y + enemy.flashStepTo.y) * 0.5,
+          1.05,
+          0.64,
+          0.06,
+        );
+      }
+
+      if (
+        enemy.animState === "stageOneCharge" ||
+        enemy.animState === "stageOneSpecial"
+      ) {
+        const duration = getAnimationDuration(enemy, enemy.animState, 0.9);
+        const ratio = clamp(enemy.animTime / Math.max(0.01, duration), 0, 1);
+        pushDisturbance(
+          enemy.x,
+          enemy.y,
+          enemy.animState === "stageOneSpecial"
+            ? 1.58 + Math.sin(ratio * Math.PI) * 0.42
+            : 1.18 + ratio * 0.46,
+          enemy.animState === "stageOneSpecial"
+            ? 0.9
+            : 0.54 + ratio * 0.34,
+          0.07,
+        );
+      }
+    });
+
+    state.effects.forEach((effect) => {
+      if (!effect || effect.remove) {
+        return;
+      }
+
+      if (effect.type === "reeanaEndingVictory" && effect.actor) {
+        const blastActive =
+          effect.age >= effect.flashStart - 0.08 &&
+          effect.age <= effect.flashEnd + 1.05;
+        if (blastActive) {
+          const blastRatio = clamp(
+            (effect.age - effect.flashStart) /
+              Math.max(0.0001, effect.flashEnd - effect.flashStart),
+            0,
+            1,
+          );
+          const smolder = Math.exp(-Math.max(0, effect.age - effect.flashEnd) * 1.2);
+          pushDisturbance(
+            effect.actor.x,
+            effect.actor.y,
+            1.84 + easeOutCubic(blastRatio) * 1.72 + smolder * 0.44,
+            0.72 + easeOutCubic(blastRatio) * 0.62 + smolder * 0.28,
+            0.02,
+          );
+        }
+        return;
+      }
+
+      const ratio = effect.duration
+        ? clamp(effect.age / Math.max(0.01, effect.duration), 0, 1)
+        : 0;
+      if (effect.type === "burst") {
+        pushDisturbance(
+          effect.x,
+          effect.y,
+          effect.radius * lerp(0.42, 1.18, ratio),
+          (1 - ratio) * 0.95,
+          0.1,
+        );
+        return;
+      }
+      if (effect.type === "ring") {
+        pushDisturbance(
+          effect.x,
+          effect.y,
+          effect.radius * lerp(0.38, 1.06, ratio),
+          (1 - ratio * 0.45) * 0.78,
+          0.15,
+        );
+        return;
+      }
+      if (effect.type === "castCircle") {
+        pushDisturbance(
+          effect.x,
+          effect.y,
+          lerp(0.38, 1.14, ratio),
+          0.48 * (1 - ratio * 0.35),
+          0.2,
+        );
+        return;
+      }
+      if (effect.type === "shockCast") {
+        pushDisturbance(
+          effect.x,
+          effect.y,
+          lerp(0.3, 0.68, ratio),
+          0.44 * (1 - ratio * 0.6),
+          0.25,
+        );
+        return;
+      }
+      if (effect.type === "volleyMark") {
+        const pulse = 0.78 + Math.sin(effect.age * 10) * 0.12;
+        pushDisturbance(
+          effect.x,
+          effect.y,
+          effect.radius * pulse,
+          effect.triggered ? 0.82 : 0.62,
+          0.12,
+        );
+        return;
+      }
+      if (effect.type === "lightningMark") {
+        const pulse = effect.triggered
+          ? 1.14
+          : 0.72 + Math.sin(effect.age * 12) * 0.16;
+        pushDisturbance(
+          effect.x,
+          effect.y,
+          effect.radius * pulse,
+          (effect.triggered ? 0.74 : 0.48) * (effect.intensity || 1),
+          0.05,
+        );
+      }
+    });
+
+    disturbances.sort(
+      (a, b) =>
+        a.priority - b.priority ||
+        b.intensity - a.intensity ||
+        a.distance - b.distance,
+    );
+
+    const count = Math.min(disturbances.length, FOG_MAX_DISTURBANCES);
+    for (let index = 0; index < count; index += 1) {
+      const disturbance = disturbances[index];
+      const base = index * 4;
+      data[base] = disturbance.x;
+      data[base + 1] = disturbance.y;
+      data[base + 2] = disturbance.radius;
+      data[base + 3] = disturbance.intensity;
+    }
+
+    return { count, data };
+  }
+
+  function renderFogOverlay(
+    shakeX,
+    shakeY,
+    showFog,
+    reeanaTransformationBurstState = null,
+  ) {
+    const gl = fogRenderer.gl;
+    if (!gl || !state.visuals.webglReady) {
+      return;
+    }
+
+    if (
+      !showFog ||
+      !state.visuals.glEffectsEnabled ||
+      !state.stage ||
+      !isRailStage()
+    ) {
+      clearFogCanvas();
+      return;
+    }
+
+    resizeFogCanvas();
+    const metrics = getRailProjectionMetrics();
+    const actorData = collectFogActors();
+    const disturbanceData = collectFogDisturbances();
+    const lightningData = collectLightningOverlayData();
+    const reeanaAuraData = getActiveReeanaAuraOverlayData(
+      reeanaTransformationBurstState,
+    );
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+    gl.useProgram(fogRenderer.program);
+    gl.bindBuffer(gl.ARRAY_BUFFER, fogRenderer.buffer);
+    gl.enableVertexAttribArray(fogRenderer.attribs.position);
+    gl.vertexAttribPointer(fogRenderer.attribs.position, 2, gl.FLOAT, false, 0, 0);
+    gl.uniform2f(
+      fogRenderer.uniforms.resolution,
+      fogCanvas.width || 1,
+      fogCanvas.height || 1,
+    );
+    gl.uniform1f(fogRenderer.uniforms.time, state.time);
+    gl.uniform1f(
+      fogRenderer.uniforms.floorTop,
+      metrics.floorTop * dpr,
+    );
+    gl.uniform1f(
+      fogRenderer.uniforms.floorBottom,
+      metrics.floorBottom * dpr,
+    );
+    gl.uniform1f(
+      fogRenderer.uniforms.marginLeft,
+      metrics.marginLeft * dpr,
+    );
+    gl.uniform1f(
+      fogRenderer.uniforms.pixelsPerUnit,
+      metrics.pixelsPerUnit * dpr,
+    );
+    gl.uniform1f(fogRenderer.uniforms.cameraX, state.stage.cameraX);
+    gl.uniform1f(fogRenderer.uniforms.laneMin, state.stage.laneMin);
+    gl.uniform1f(fogRenderer.uniforms.laneMax, state.stage.laneMax);
+    gl.uniform2f(
+      fogRenderer.uniforms.shakeOffset,
+      shakeX * dpr,
+      shakeY * dpr,
+    );
+    gl.uniform1f(fogRenderer.uniforms.actorCount, actorData.count);
+    gl.uniform4fv(fogRenderer.uniforms.actorData, actorData.data);
+    gl.uniform1f(
+      fogRenderer.uniforms.disturbanceCount,
+      disturbanceData.count,
+    );
+    gl.uniform4fv(
+      fogRenderer.uniforms.disturbanceData,
+      disturbanceData.data,
+    );
+    gl.uniform1f(fogRenderer.uniforms.lightningActive, lightningData.active);
+    gl.uniform1f(fogRenderer.uniforms.lightningAlpha, lightningData.alpha);
+    gl.uniform1f(
+      fogRenderer.uniforms.lightningAfterimage,
+      lightningData.afterimage,
+    );
+    gl.uniform1f(
+      fogRenderer.uniforms.lightningCharge,
+      lightningData.charge,
+    );
+    gl.uniform1f(
+      fogRenderer.uniforms.lightningIntensity,
+      lightningData.intensity,
+    );
+    gl.uniform2f(
+      fogRenderer.uniforms.lightningCenter,
+      lightningData.center.x * dpr,
+      lightningData.center.y * dpr,
+    );
+    gl.uniform2f(
+      fogRenderer.uniforms.stormFocus,
+      lightningData.stormFocus.x * dpr,
+      lightningData.stormFocus.y * dpr,
+    );
+    gl.uniform1f(
+      fogRenderer.uniforms.reeanaAuraActive,
+      reeanaAuraData.active,
+    );
+    gl.uniform1f(
+      fogRenderer.uniforms.reeanaAuraIntensity,
+      reeanaAuraData.intensity,
+    );
+    gl.uniform1f(
+      fogRenderer.uniforms.reeanaAuraPulse,
+      reeanaAuraData.pulse,
+    );
+    gl.uniform1f(
+      fogRenderer.uniforms.reeanaAuraProgress,
+      reeanaAuraData.progress,
+    );
+    gl.uniform1f(
+      fogRenderer.uniforms.reeanaAuraDarkEnergy,
+      reeanaAuraData.darkEnergy || 0,
+    );
+    gl.uniform2f(
+      fogRenderer.uniforms.reeanaAuraOrigin,
+      reeanaAuraData.origin.x * dpr,
+      reeanaAuraData.origin.y * dpr,
+    );
+    gl.uniform2f(
+      fogRenderer.uniforms.reeanaAuraShell,
+      reeanaAuraData.shell.x * dpr,
+      reeanaAuraData.shell.y * dpr,
+    );
+    gl.uniform4fv(
+      fogRenderer.uniforms.reeanaFireMetricsA,
+      reeanaAuraData.particleMetrics.fireA,
+    );
+    gl.uniform4fv(
+      fogRenderer.uniforms.reeanaFireMetricsB,
+      reeanaAuraData.particleMetrics.fireB,
+    );
+    gl.uniform4fv(
+      fogRenderer.uniforms.reeanaSparkMetricsA,
+      reeanaAuraData.particleMetrics.sparkA,
+    );
+    gl.uniform4fv(
+      fogRenderer.uniforms.reeanaSparkMetricsB,
+      reeanaAuraData.particleMetrics.sparkB,
+    );
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, fogRenderer.textures.reeanaGradient);
+    gl.uniform1i(fogRenderer.uniforms.reeanaParticleTexture, 0);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, fogRenderer.textures.reeanaHeart);
+    gl.uniform1i(fogRenderer.uniforms.reeanaHeartTexture, 1);
+    gl.uniform1f(
+      fogRenderer.uniforms.lightningSegmentCount,
+      lightningData.segmentCount,
+    );
+    gl.uniform4fv(fogRenderer.uniforms.lightningSegments, lightningData.data);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    renderReeanaAuraParticles(gl, reeanaAuraData, dpr);
   }
 
   function getPreviewDrawConfig(animation, angle) {
@@ -9630,92 +11576,199 @@
     }
   }
 
-  function drawLightningBolt(point, effect) {
+  function buildLightningPath(
+    start,
+    end,
+    seed,
+    intensity,
+    explosionAge,
+    swayScale = 1,
+    segmentCount = 5,
+  ) {
+    const path = [start];
+    const dx = end.x - start.x;
+    const dy = end.y - start.y;
+    const branchLength = Math.hypot(dx, dy) || 1;
+    const normal = { x: -dy / branchLength, y: dx / branchLength };
+    for (let i = 1; i < segmentCount; i += 1) {
+      const t = i / segmentCount;
+      const sway =
+        (1 - t * 0.68) *
+        (14 + intensity * 6 + branchLength * 0.06) *
+        swayScale;
+      path.push({
+        x:
+          lerp(start.x, end.x, t) +
+          normal.x *
+            Math.sin(seed * 5.7 + i * 1.38 + explosionAge * 34) *
+            sway +
+          Math.cos(seed * 3.9 + i * 0.92) * sway * 0.18,
+        y:
+          lerp(start.y, end.y, t) +
+          normal.y *
+            Math.sin(seed * 5.7 + i * 1.38 + explosionAge * 34) *
+            sway +
+          Math.cos(seed * 7.2 + i * 1.16 + explosionAge * 28) *
+            sway *
+            0.22,
+      });
+    }
+    path.push(end);
+    return path;
+  }
+
+  function sampleLightningPathPoint(path, ratioValue) {
+    const scaled = clamp(ratioValue, 0, 1) * (path.length - 1);
+    const index = Math.floor(scaled);
+    const localRatio = scaled - index;
+    const current = path[index];
+    const next = path[Math.min(path.length - 1, index + 1)];
+    return {
+      x: lerp(current.x, next.x, localRatio),
+      y: lerp(current.y, next.y, localRatio),
+    };
+  }
+
+  function getLightningStormChargeRatio(effect) {
+    const stormStart = Math.min(
+      effect.delay - 0.12,
+      Math.max(0, effect.cutInDuration || 0),
+    );
+    if (effect.delay <= stormStart + 0.001) {
+      return 1;
+    }
+    return clamp(
+      (effect.age - stormStart) / Math.max(0.0001, effect.delay - stormStart),
+      0,
+      1,
+    );
+  }
+
+  function buildMageSkyfallChargeGeometry(effect) {
+    const targetPoint = isoToScreen(effect.x, effect.y);
+    const sourcePoint = isoToScreen(
+      effect.sourceX ?? state.player?.x ?? effect.x,
+      effect.sourceY ?? state.player?.y ?? effect.y,
+    );
+    const stormRatio = getLightningStormChargeRatio(effect);
+    const castRatio = clamp(effect.age / Math.max(0.0001, effect.delay), 0, 1);
+    const intensity = effect.intensity || 1;
+    const focusPoint = {
+      x:
+        targetPoint.x +
+        Math.sin(state.time * 7.4 + effect.seed * 1.7) * (18 - stormRatio * 12),
+      y: Math.max(
+        30,
+        targetPoint.y -
+          lerp(116, 228 + intensity * 18, easeOutCubic(stormRatio)),
+      ),
+    };
+    const cloudAnchors = Array.from({ length: 6 }, (_, index) => ({
+      x: clamp(
+        focusPoint.x +
+          (index - 2.5) * (108 - stormRatio * 18) +
+          Math.sin(effect.seed * 3.2 + index * 1.14) * 18,
+        -32,
+        state.viewport.width + 32,
+      ),
+      y: -26 - (index % 2) * 16,
+    }));
+    const skyPaths = cloudAnchors.map((anchor, index) =>
+      buildLightningPath(
+        anchor,
+        focusPoint,
+        effect.seed + index * 0.73,
+        intensity * 0.88,
+        effect.age,
+        0.42 + stormRatio * 0.52,
+        5,
+      ),
+    );
+    const focusBranches = Array.from({ length: 5 }, (_, index) => {
+      const angle = -Math.PI * 0.9 + index * 0.46 + Math.sin(effect.seed + index) * 0.12;
+      const length =
+        40 + intensity * 10 + stormRatio * 34 + (index % 2) * 14;
+      return buildLightningPath(
+        focusPoint,
+        {
+          x: focusPoint.x + Math.cos(angle) * length,
+          y: focusPoint.y + Math.sin(angle) * (length * 0.48),
+        },
+        effect.seed + 7.4 + index * 0.67,
+        intensity,
+        effect.age,
+        0.34 + stormRatio * 0.2,
+        4,
+      );
+    });
+    const descendTip = {
+      x:
+        lerp(focusPoint.x, targetPoint.x, 0.24 + stormRatio * 0.52) +
+        Math.sin(effect.seed * 8.6 + effect.age * 14) * (8 - stormRatio * 5),
+      y: lerp(
+        focusPoint.y + 28,
+        targetPoint.y - 26,
+        easeInCubic(stormRatio * 0.94),
+      ),
+    };
+    const descentPath = buildLightningPath(
+      focusPoint,
+      descendTip,
+      effect.seed + 9.6,
+      intensity * 1.02,
+      effect.age,
+      0.54 + stormRatio * 0.22,
+      6,
+    );
+    const sourceHead = { x: sourcePoint.x, y: sourcePoint.y - 34 };
+    const sourceBridge = buildLightningPath(
+      sourceHead,
+      {
+        x: lerp(sourceHead.x + 8, focusPoint.x - 18, 0.38 + stormRatio * 0.14),
+        y: lerp(sourceHead.y - 34, focusPoint.y + 36, 0.56),
+      },
+      effect.seed + 12.4,
+      intensity * 0.72,
+      effect.age,
+      0.32,
+      4,
+    );
+
+    return {
+      intensity,
+      castRatio,
+      stormRatio,
+      targetPoint,
+      sourcePoint,
+      focusPoint,
+      skyPaths,
+      focusBranches,
+      descentPath,
+      descendTip,
+      sourceBridge,
+    };
+  }
+
+  function buildLightningBoltGeometry(point, effect) {
     const ratio = clamp(effect.explosionAge / 0.42, 0, 1);
     const alpha = 1 - ratio;
-    if (alpha <= 0) {
-      return;
-    }
-
     const intensity = effect.intensity || 1;
+    const impactPoint = { x: point.x, y: point.y - 8 };
     const topY = point.y - (220 + intensity * 34);
-    const impactY = point.y - 8;
     const mainPath = [];
-    const segments = 7;
+    const mainSegments = 7;
 
-    for (let i = 0; i <= segments; i += 1) {
-      const t = i / segments;
+    for (let i = 0; i <= mainSegments; i += 1) {
+      const t = i / mainSegments;
       const sway = (1 - t) * (18 + intensity * 6);
       mainPath.push({
         x:
           point.x +
           Math.sin(effect.seed * 7.1 + i * 1.43 + effect.explosionAge * 40) *
             sway,
-        y: lerp(topY, impactY, t),
+        y: lerp(topY, impactPoint.y, t),
       });
     }
-
-    const drawPath = (path, color, width, opacity) => {
-      ctx.strokeStyle = toRgba(color, opacity);
-      ctx.lineWidth = width;
-      ctx.beginPath();
-      ctx.moveTo(path[0].x, path[0].y);
-      for (let i = 1; i < path.length; i += 1) {
-        ctx.lineTo(path[i].x, path[i].y);
-      }
-      ctx.stroke();
-    };
-
-    const createBranchPath = (
-      start,
-      end,
-      seed,
-      swayScale = 1,
-      segmentCount = 5,
-    ) => {
-      const path = [start];
-      const dx = end.x - start.x;
-      const dy = end.y - start.y;
-      const branchLength = Math.hypot(dx, dy) || 1;
-      const normal = { x: -dy / branchLength, y: dx / branchLength };
-      for (let i = 1; i < segmentCount; i += 1) {
-        const t = i / segmentCount;
-        const sway =
-          (1 - t * 0.68) *
-          (14 + intensity * 6 + branchLength * 0.06) *
-          swayScale;
-        path.push({
-          x:
-            lerp(start.x, end.x, t) +
-            normal.x *
-              Math.sin(seed * 5.7 + i * 1.38 + effect.explosionAge * 34) *
-              sway +
-            Math.cos(seed * 3.9 + i * 0.92) * sway * 0.18,
-          y:
-            lerp(start.y, end.y, t) +
-            normal.y *
-              Math.sin(seed * 5.7 + i * 1.38 + effect.explosionAge * 34) *
-              sway +
-            Math.cos(seed * 7.2 + i * 1.16 + effect.explosionAge * 28) *
-              sway *
-              0.22,
-        });
-      }
-      path.push(end);
-      return path;
-    };
-
-    const getPathPoint = (path, ratioValue) => {
-      const scaled = clamp(ratioValue, 0, 1) * (path.length - 1);
-      const index = Math.floor(scaled);
-      const localRatio = scaled - index;
-      const current = path[index];
-      const next = path[Math.min(path.length - 1, index + 1)];
-      return {
-        x: lerp(current.x, next.x, localRatio),
-        y: lerp(current.y, next.y, localRatio),
-      };
-    };
 
     const fallbackBranches = Array.from({ length: 3 }, (_, index) => ({
       x:
@@ -9734,12 +11787,14 @@
       const targetPoint = target.screenPoint || isoToScreen(target.x, target.y);
       const endPoint = { x: targetPoint.x, y: targetPoint.y - 18 };
       const startRatio = clamp(0.38 + index * 0.06, 0.34, 0.88);
-      const start = getPathPoint(mainPath, startRatio);
+      const start = sampleLightningPathPoint(mainPath, startRatio);
       const branchSeed = target.seed ?? effect.seed + index * 0.51;
-      const mainBranch = createBranchPath(
+      const mainBranch = buildLightningPath(
         start,
         endPoint,
         branchSeed,
+        intensity,
+        effect.explosionAge,
         hasRealTargets ? 1.28 : 0.96,
         6,
       );
@@ -9747,7 +11802,7 @@
       const offshootCount = hasRealTargets ? 2 : 1;
       for (let branchIndex = 0; branchIndex < offshootCount; branchIndex += 1) {
         const anchorRatio = 0.3 + branchIndex * 0.26;
-        const anchor = getPathPoint(mainBranch, anchorRatio);
+        const anchor = sampleLightningPathPoint(mainBranch, anchorRatio);
         const branchDirection = normalize(
           endPoint.x - start.x || 0.01,
           endPoint.y - start.y || 0.01,
@@ -9766,10 +11821,12 @@
             branchDirection.y * (8 + branchIndex * 4),
         };
         subBranches.push(
-          createBranchPath(
+          buildLightningPath(
             anchor,
             offshootEnd,
             branchSeed + branchIndex * 0.71,
+            intensity,
+            effect.explosionAge,
             0.56,
             4,
           ),
@@ -9778,55 +11835,265 @@
       return { mainBranch, subBranches, endPoint, branchSeed };
     });
 
+    return {
+      alpha,
+      intensity,
+      ratio,
+      impactPoint,
+      mainPath,
+      branchTargets,
+    };
+  }
+
+  function strokeLightningPath(path, color, width, opacity) {
+    ctx.strokeStyle = toRgba(color, opacity);
+    ctx.lineWidth = width;
+    ctx.beginPath();
+    ctx.moveTo(path[0].x, path[0].y);
+    for (let i = 1; i < path.length; i += 1) {
+      ctx.lineTo(path[i].x, path[i].y);
+    }
+    ctx.stroke();
+  }
+
+  function appendLightningPathSegments(
+    path,
+    segments,
+    maxSegments = GL_LIGHTNING_MAX_SEGMENTS,
+  ) {
+    for (let i = 1; i < path.length && segments.length < maxSegments; i += 1) {
+      segments.push({
+        x1: path[i - 1].x,
+        y1: path[i - 1].y,
+        x2: path[i].x,
+        y2: path[i].y,
+      });
+    }
+  }
+
+  function collectLightningOverlayData() {
+    const data = new Float32Array(GL_LIGHTNING_MAX_SEGMENTS * 4);
+    const pendingLightning = state.effects
+      .filter((effect) => effect.type === "lightningMark" && !effect.triggered)
+      .sort(
+        (a, b) =>
+          (b.intensity || 1) - (a.intensity || 1) ||
+          b.age - a.age,
+      )[0];
+    const activeLightning = state.effects
+      .filter((effect) => effect.type === "lightningMark" && effect.triggered)
+      .sort(
+        (a, b) =>
+          (b.intensity || 1) - (a.intensity || 1) ||
+          a.explosionAge - b.explosionAge,
+      )[0];
+    const pendingTargetPoint = pendingLightning
+      ? isoToScreen(pendingLightning.x, pendingLightning.y)
+      : { x: 0, y: 0 };
+    const pendingChargeGeometry = pendingLightning
+      ? buildMageSkyfallChargeGeometry(pendingLightning)
+      : null;
+    const charge = pendingLightning
+      ? getLightningStormChargeRatio(pendingLightning)
+      : 0;
+
+    if (!activeLightning) {
+      return {
+        active: 0,
+        alpha: 0,
+        afterimage: 0,
+        charge,
+        intensity: 0,
+        center: pendingTargetPoint,
+        stormFocus: pendingChargeGeometry?.focusPoint || pendingTargetPoint,
+        segmentCount: 0,
+        data,
+      };
+    }
+
+    const point = isoToScreen(activeLightning.x, activeLightning.y);
+    const geometry = buildLightningBoltGeometry(point, activeLightning);
+    const afterimage = clamp(
+      1 -
+        activeLightning.explosionAge /
+          Math.max(0.0001, activeLightning.afterimageDuration || 0.88),
+      0,
+      1,
+    );
+    if (geometry.alpha <= 0.01 && afterimage <= 0.01) {
+      return {
+        active: 0,
+        alpha: 0,
+        afterimage: 0,
+        charge,
+        intensity: 0,
+        center: geometry.impactPoint,
+        stormFocus: pendingChargeGeometry?.focusPoint || geometry.impactPoint,
+        segmentCount: 0,
+        data,
+      };
+    }
+
+    const segments = [];
+    const viewportWidth = Math.max(state.viewport.width || canvas.width || 1, 1);
+    const viewportHeight = Math.max(state.viewport.height || canvas.height || 1, 1);
+    appendLightningPathSegments(geometry.mainPath, segments);
+    const screenTargets = [
+      { x: 18, y: clamp(geometry.impactPoint.y - 150, 26, viewportHeight * 0.4) },
+      { x: viewportWidth * 0.18, y: 20 },
+      { x: viewportWidth * 0.34, y: 18 },
+      { x: viewportWidth * 0.66, y: 18 },
+      { x: viewportWidth * 0.82, y: 22 },
+      {
+        x: viewportWidth - 18,
+        y: clamp(geometry.impactPoint.y - 138, 26, viewportHeight * 0.42),
+      },
+    ];
+    const screenBranches = screenTargets.map((target, index) =>
+      buildLightningPath(
+        sampleLightningPathPoint(
+          geometry.mainPath,
+          clamp(0.16 + index * 0.1, 0.14, 0.78),
+        ),
+        target,
+        activeLightning.seed + 3.7 + index * 0.61,
+        geometry.intensity,
+        activeLightning.explosionAge,
+        0.92 + (index % 2) * 0.14,
+        3,
+      ),
+    );
+    screenBranches.forEach((branchPath) =>
+      appendLightningPathSegments(branchPath, segments),
+    );
+    const echoBranches = screenBranches.slice(0, 3).map((branchPath, index) =>
+      buildLightningPath(
+        sampleLightningPathPoint(branchPath, 0.42 + index * 0.08),
+        {
+          x: clamp(
+            sampleLightningPathPoint(branchPath, 0.72).x +
+              (index % 2 === 0 ? -1 : 1) * (82 + index * 34),
+            18,
+            viewportWidth - 18,
+          ),
+          y: clamp(
+            sampleLightningPathPoint(branchPath, 0.72).y - (56 + index * 18),
+            18,
+            viewportHeight * 0.62,
+          ),
+        },
+        activeLightning.seed + 7.2 + index * 0.73,
+        geometry.intensity,
+        activeLightning.explosionAge,
+        0.54,
+        3,
+      ),
+    );
+    echoBranches.forEach((branchPath) =>
+      appendLightningPathSegments(branchPath, segments),
+    );
+    geometry.branchTargets.slice(0, 4).forEach(({ endPoint, branchSeed }, index) => {
+      const overlayBranch = buildLightningPath(
+        sampleLightningPathPoint(
+          geometry.mainPath,
+          clamp(0.34 + index * 0.08, 0.3, 0.82),
+        ),
+        endPoint,
+        branchSeed + 0.17,
+        geometry.intensity,
+        activeLightning.explosionAge,
+        1.18,
+        4,
+      );
+      appendLightningPathSegments(overlayBranch, segments);
+    });
+
+    const segmentCount = Math.min(segments.length, GL_LIGHTNING_MAX_SEGMENTS);
+    for (let index = 0; index < segmentCount; index += 1) {
+      const segment = segments[index];
+      const base = index * 4;
+      data[base] = segment.x1;
+      data[base + 1] = segment.y1;
+      data[base + 2] = segment.x2;
+      data[base + 3] = segment.y2;
+    }
+
+    return {
+      active: geometry.alpha > 0.01 ? 1 : 0,
+      alpha: geometry.alpha,
+      afterimage,
+      charge,
+      intensity: geometry.intensity,
+      center: geometry.impactPoint,
+      stormFocus: pendingChargeGeometry?.focusPoint || {
+        x: geometry.impactPoint.x,
+        y: Math.max(28, geometry.impactPoint.y - 210),
+      },
+      segmentCount,
+      data,
+    };
+  }
+
+  function drawLightningBolt(point, effect) {
+    const geometry = buildLightningBoltGeometry(point, effect);
+    if (geometry.alpha <= 0) {
+      return;
+    }
+
     ctx.save();
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
-    drawPath(
-      mainPath,
+    strokeLightningPath(
+      geometry.mainPath,
       effect.color,
-      16 + intensity * 3 - ratio * 5,
-      alpha * 0.24,
+      16 + geometry.intensity * 3 - geometry.ratio * 5,
+      geometry.alpha * 0.24,
     );
-    drawPath(mainPath, "#f4fbff", 7 + intensity * 1.1 - ratio * 2.1, alpha * 1);
-    branchTargets.forEach(
+    strokeLightningPath(
+      geometry.mainPath,
+      "#f4fbff",
+      7 + geometry.intensity * 1.1 - geometry.ratio * 2.1,
+      geometry.alpha,
+    );
+    geometry.branchTargets.forEach(
       ({ mainBranch, subBranches, endPoint, branchSeed }) => {
-        drawPath(
+        strokeLightningPath(
           mainBranch,
           effect.color,
-          7.8 + intensity * 1.2 - ratio * 2.2,
-          alpha * 0.22,
+          7.8 + geometry.intensity * 1.2 - geometry.ratio * 2.2,
+          geometry.alpha * 0.22,
         );
-        drawPath(
+        strokeLightningPath(
           mainBranch,
           "#dcecff",
-          3.2 + intensity * 0.38 - ratio * 0.8,
-          alpha * 0.94,
+          3.2 + geometry.intensity * 0.38 - geometry.ratio * 0.8,
+          geometry.alpha * 0.94,
         );
         subBranches.forEach((branchPath) => {
-          drawPath(
+          strokeLightningPath(
             branchPath,
             effect.color,
-            3.6 + intensity * 0.5 - ratio,
-            alpha * 0.14,
+            3.6 + geometry.intensity * 0.5 - geometry.ratio,
+            geometry.alpha * 0.14,
           );
-          drawPath(
+          strokeLightningPath(
             branchPath,
             "#eff7ff",
-            1.45 + intensity * 0.18 - ratio * 0.32,
-            alpha * 0.72,
+            1.45 + geometry.intensity * 0.18 - geometry.ratio * 0.32,
+            geometry.alpha * 0.72,
           );
         });
 
         const endFlash =
           9 +
-          intensity * 2 +
+          geometry.intensity * 2 +
           Math.sin(branchSeed * 9 + effect.explosionAge * 52) * 1.4;
-        ctx.fillStyle = toRgba("#f5fbff", alpha * 0.4);
+        ctx.fillStyle = toRgba("#f5fbff", geometry.alpha * 0.4);
         ctx.beginPath();
         ctx.arc(endPoint.x, endPoint.y, endFlash, 0, Math.PI * 2);
         ctx.fill();
 
-        ctx.strokeStyle = toRgba(effect.color, alpha * 0.48);
+        ctx.strokeStyle = toRgba(effect.color, geometry.alpha * 0.48);
         ctx.lineWidth = 2.4;
         ctx.beginPath();
         ctx.moveTo(endPoint.x - endFlash * 0.8, endPoint.y - endFlash * 0.18);
@@ -9836,6 +12103,216 @@
         ctx.stroke();
       },
     );
+    ctx.restore();
+  }
+
+  function drawMageSkyfallCharge(effect) {
+    const geometry = buildMageSkyfallChargeGeometry(effect);
+    if (geometry.stormRatio <= 0.01) {
+      return;
+    }
+
+    const pulse = 0.9 + Math.sin(state.time * 12 + effect.seed * 2.1) * 0.1;
+    const darkAlpha = 0.04 + geometry.stormRatio * 0.16;
+    const skyGlowRadius = 190 + geometry.stormRatio * 84 + geometry.intensity * 26;
+
+    ctx.save();
+    ctx.fillStyle = toRgba("#030816", darkAlpha);
+    ctx.fillRect(0, 0, state.viewport.width, state.viewport.height);
+
+    const stormGlow = ctx.createRadialGradient(
+      geometry.focusPoint.x,
+      geometry.focusPoint.y,
+      12,
+      geometry.focusPoint.x,
+      geometry.focusPoint.y,
+      skyGlowRadius,
+    );
+    stormGlow.addColorStop(0, toRgba("#eff8ff", 0.08 + geometry.stormRatio * 0.12));
+    stormGlow.addColorStop(0.22, toRgba("#78c8ff", 0.1 + geometry.stormRatio * 0.12));
+    stormGlow.addColorStop(0.6, toRgba("#16345f", 0.12 + geometry.stormRatio * 0.08));
+    stormGlow.addColorStop(1, "rgba(255,255,255,0)");
+    ctx.fillStyle = stormGlow;
+    ctx.fillRect(
+      geometry.focusPoint.x - skyGlowRadius,
+      geometry.focusPoint.y - skyGlowRadius,
+      skyGlowRadius * 2,
+      skyGlowRadius * 2,
+    );
+
+    const targetBoil = ctx.createRadialGradient(
+      geometry.targetPoint.x,
+      geometry.targetPoint.y - 10,
+      6,
+      geometry.targetPoint.x,
+      geometry.targetPoint.y - 8,
+      96 + geometry.stormRatio * 34,
+    );
+    targetBoil.addColorStop(0, toRgba("#eff7ff", 0.06 + geometry.stormRatio * 0.1));
+    targetBoil.addColorStop(0.34, toRgba("#6ec6ff", 0.08 + geometry.stormRatio * 0.08));
+    targetBoil.addColorStop(1, "rgba(255,255,255,0)");
+    ctx.fillStyle = targetBoil;
+    ctx.fillRect(
+      geometry.targetPoint.x - 120,
+      geometry.targetPoint.y - 90,
+      240,
+      180,
+    );
+
+    if (state.player && !state.player.dying && state.assetsReady) {
+      const animation = getAnimation(state.player);
+      if (animation) {
+        const drawConfig = getAnimationDrawConfig(state.player, animation);
+        const frameIndex = getActorFrameIndex(state.player, animation);
+        const ghostImage = imageCache.get(animation.sheet);
+        if (ghostImage) {
+          [-1, 1].forEach((direction, index) => {
+            drawStripAtPoint(
+              {
+                x:
+                  geometry.sourcePoint.x -
+                  direction * (8 + geometry.stormRatio * 10),
+                y:
+                  geometry.sourcePoint.y -
+                  4 -
+                  index * 3 -
+                  geometry.stormRatio * 4,
+              },
+              animation,
+              frameIndex,
+              drawConfig,
+              ghostImage,
+              "brightness(1.28) saturate(1.15)",
+              0.08 + geometry.stormRatio * 0.08,
+              1,
+            );
+          });
+        }
+      }
+    }
+    ctx.restore();
+
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    strokeLightningPath(
+      geometry.sourceBridge,
+      effect.color,
+      4.2 + geometry.stormRatio * 1.6,
+      0.08 + geometry.stormRatio * 0.12,
+    );
+    strokeLightningPath(
+      geometry.sourceBridge,
+      "#f4fbff",
+      1.9 + geometry.stormRatio * 0.8,
+      0.18 + geometry.stormRatio * 0.18,
+    );
+    geometry.skyPaths.forEach((path, index) => {
+      const alpha = 0.08 + geometry.stormRatio * 0.08 + (index % 2) * 0.015;
+      strokeLightningPath(
+        path,
+        effect.color,
+        4 + geometry.stormRatio * 1.8,
+        alpha,
+      );
+      strokeLightningPath(
+        path,
+        "#f3fbff",
+        1.7 + geometry.stormRatio * 0.7,
+        alpha * 1.8,
+      );
+    });
+    geometry.focusBranches.forEach((path, index) => {
+      const alpha = 0.09 + geometry.stormRatio * 0.1 + (index % 2) * 0.01;
+      strokeLightningPath(
+        path,
+        effect.color,
+        3.2 + geometry.stormRatio * 1.2,
+        alpha,
+      );
+      strokeLightningPath(
+        path,
+        "#edf8ff",
+        1.3 + geometry.stormRatio * 0.5,
+        alpha * 1.65,
+      );
+    });
+    strokeLightningPath(
+      geometry.descentPath,
+      effect.color,
+      5.4 + geometry.stormRatio * 1.8,
+      0.1 + geometry.stormRatio * 0.12,
+    );
+    strokeLightningPath(
+      geometry.descentPath,
+      "#f4fbff",
+      2.2 + geometry.stormRatio * 0.7,
+      0.18 + geometry.stormRatio * 0.16,
+    );
+
+    ctx.fillStyle = toRgba("#f4fbff", 0.14 + geometry.stormRatio * 0.18);
+    ctx.beginPath();
+    ctx.arc(
+      geometry.focusPoint.x,
+      geometry.focusPoint.y,
+      12 + geometry.stormRatio * 8 + pulse * 4,
+      0,
+      TAU,
+    );
+    ctx.fill();
+
+    ctx.strokeStyle = toRgba(effect.color, 0.26 + geometry.stormRatio * 0.18);
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.ellipse(
+      geometry.targetPoint.x,
+      geometry.targetPoint.y,
+      effect.radius * (24 + geometry.stormRatio * 16) * pulse,
+      effect.radius * (11 + geometry.stormRatio * 8) * pulse,
+      0,
+      0,
+      TAU,
+    );
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawMageSkyfallAfterimage(effect) {
+    const lingerRatio = clamp(
+      effect.explosionAge / Math.max(0.0001, effect.afterimageDuration || 0.88),
+      0,
+      1,
+    );
+    const lingerAlpha = (1 - lingerRatio) * 0.16;
+    if (lingerAlpha <= 0.01) {
+      return;
+    }
+
+    const point = isoToScreen(effect.x, effect.y);
+    const ghostEffect = {
+      ...effect,
+      explosionAge: Math.min(effect.explosionAge * 0.34, 0.12),
+    };
+    const geometry = buildLightningBoltGeometry(point, ghostEffect);
+
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    ctx.translate(-5 * (1 - lingerRatio), 3 * (1 - lingerRatio));
+    strokeLightningPath(
+      geometry.mainPath,
+      "#74aefe",
+      4.4 + (1 - lingerRatio) * 2.1,
+      lingerAlpha,
+    );
+    geometry.branchTargets.forEach(({ mainBranch }) => {
+      strokeLightningPath(
+        mainBranch,
+        "#8cc4ff",
+        2.2 + (1 - lingerRatio) * 1.2,
+        lingerAlpha * 0.8,
+      );
+    });
     ctx.restore();
   }
 
@@ -9875,56 +12352,91 @@
       ctx.stroke();
     }
 
-    if (state.player?.defKey === "mage" && state.player.specialCharging) {
+    const pendingMageSkyfall =
+      state.player?.defKey === "mage"
+        ? state.effects.find(
+            (effect) => effect.type === "lightningMark" && !effect.triggered,
+          ) || null
+        : null;
+
+    if (
+      state.player?.defKey === "mage" &&
+      (state.player.specialCharging || pendingMageSkyfall)
+    ) {
       const player = state.player;
       const point = isoToScreen(player.x, player.y);
-      const chargeRatio = clamp(
-        player.specialChargeTime / player.specialChargeMax,
-        0,
-        1,
+      const pendingRatio = pendingMageSkyfall
+        ? clamp(pendingMageSkyfall.age / pendingMageSkyfall.delay, 0, 1)
+        : 0;
+      const stormRatio = pendingMageSkyfall
+        ? getLightningStormChargeRatio(pendingMageSkyfall)
+        : 0;
+      const chargeRatio = Math.max(
+        clamp(player.specialChargeTime / player.specialChargeMax, 0, 1),
+        pendingRatio,
       );
       const mageColor = getClassDef("mage").render.effectColor;
-      const pulse = 0.92 + Math.sin(state.time * 10) * 0.06;
+      const pulse = 0.92 + Math.sin(state.time * (10 + stormRatio * 3)) * 0.06;
 
-      ctx.strokeStyle = toRgba("#f3fbff", 0.12 + chargeRatio * 0.12);
+      ctx.strokeStyle = toRgba(
+        "#f3fbff",
+        0.12 + chargeRatio * 0.12 + stormRatio * 0.08,
+      );
       ctx.lineWidth = 1.4;
       ctx.beginPath();
       ctx.ellipse(
         point.x,
         point.y + 2,
-        (18 + chargeRatio * 22) * pulse,
-        (8 + chargeRatio * 10) * pulse,
+        (18 + chargeRatio * 22 + stormRatio * 10) * pulse,
+        (8 + chargeRatio * 10 + stormRatio * 6) * pulse,
         0,
         0,
         Math.PI * 2,
       );
       ctx.stroke();
 
-      ctx.strokeStyle = toRgba(mageColor, 0.18 + chargeRatio * 0.18);
-      ctx.lineWidth = 2 + chargeRatio * 1.2;
+      ctx.strokeStyle = toRgba(
+        mageColor,
+        0.18 + chargeRatio * 0.18 + stormRatio * 0.12,
+      );
+      ctx.lineWidth = 2 + chargeRatio * 1.2 + stormRatio * 0.8;
       ctx.beginPath();
       ctx.ellipse(
         point.x,
         point.y + 2,
-        28 + chargeRatio * 30,
-        12 + chargeRatio * 14,
+        28 + chargeRatio * 30 + stormRatio * 16,
+        12 + chargeRatio * 14 + stormRatio * 8,
         0,
         0,
         Math.PI * 2,
       );
       ctx.stroke();
 
+      if (pendingMageSkyfall) {
+        const skyCharge = buildMageSkyfallChargeGeometry(pendingMageSkyfall);
+        ctx.save();
+        ctx.globalCompositeOperation = "lighter";
+        strokeLightningPath(
+          skyCharge.sourceBridge,
+          "#9cd4ff",
+          3.4 + stormRatio * 1.4,
+          0.08 + stormRatio * 0.14,
+        );
+        ctx.restore();
+      }
+
       for (let i = 0; i < 6; i += 1) {
         const crackleX =
           point.x +
-          Math.sin(state.time * (8 + i) + i * 1.7) * (16 + chargeRatio * 18);
+          Math.sin(state.time * (8 + i) + i * 1.7) *
+            (16 + chargeRatio * 18 + stormRatio * 12);
         const crackleY =
           point.y -
           2 +
-          Math.cos(state.time * (6 + i) + i) * (5 + chargeRatio * 6);
+          Math.cos(state.time * (6 + i) + i) * (5 + chargeRatio * 6 + stormRatio * 5);
         ctx.strokeStyle = toRgba(
           i % 2 === 0 ? "#f6fbff" : mageColor,
-          0.18 + chargeRatio * 0.16,
+          0.18 + chargeRatio * 0.16 + stormRatio * 0.1,
         );
         ctx.lineWidth = 1.1;
         ctx.beginPath();
@@ -9941,13 +12453,24 @@
         4,
         point.x,
         point.y - 4,
-        64,
+        64 + stormRatio * 28,
       );
-      glow.addColorStop(0, toRgba("#f7fbff", 0.08 + chargeRatio * 0.08));
-      glow.addColorStop(0.35, toRgba(mageColor, 0.08 + chargeRatio * 0.08));
+      glow.addColorStop(
+        0,
+        toRgba("#f7fbff", 0.08 + chargeRatio * 0.08 + stormRatio * 0.08),
+      );
+      glow.addColorStop(
+        0.35,
+        toRgba(mageColor, 0.08 + chargeRatio * 0.08 + stormRatio * 0.08),
+      );
       glow.addColorStop(1, "rgba(255,255,255,0)");
       ctx.fillStyle = glow;
-      ctx.fillRect(point.x - 76, point.y - 52, 152, 92);
+      ctx.fillRect(
+        point.x - (76 + stormRatio * 18),
+        point.y - (52 + stormRatio * 20),
+        152 + stormRatio * 36,
+        92 + stormRatio * 40,
+      );
     }
 
     for (const effect of state.effects) {
@@ -10202,11 +12725,17 @@
         continue;
       }
 
-      if (effect.type !== "lightningMark" || !effect.triggered) {
+      if (effect.type !== "lightningMark") {
+        continue;
+      }
+
+      if (!effect.triggered) {
+        drawMageSkyfallCharge(effect);
         continue;
       }
 
       const point = isoToScreen(effect.x, effect.y);
+      drawMageSkyfallAfterimage(effect);
       drawLightningBolt(point, effect);
     }
   }
@@ -10680,60 +13209,220 @@
     };
   }
 
-  function drawDialogueSceneReeanaTransformationBurst(
-    effect,
-    reeanaEntry,
-    transitionRatio = 0,
-  ) {
-    if (!reeanaEntry) {
-      return;
+  function buildDialogueSceneFocusEntries(effect) {
+    const focusActors = getDialogueSceneFocusActors(effect);
+    if (!focusActors.length) {
+      return [];
+    }
+
+    const centerX = state.viewport.width * 0.5;
+    const stageBaseY = clamp(state.viewport.height * 0.62, 312, 486);
+    const playerStageX = centerX - clamp(state.viewport.width * 0.05, 44, 82);
+    const bossStageX = centerX + clamp(state.viewport.width * 0.075, 72, 126);
+    const sceneScale = clamp(state.viewport.height / 860, 1.08, 1.24);
+
+    return focusActors
+      .map(({ actor, role }) => {
+        const introWalkRatio =
+          role === "introReeana"
+            ? clamp(
+                actor.sceneModeAge /
+                  Math.max(
+                    0.01,
+                    actor.sceneWalkDuration || REEANA_BASE_INTRO_WALK_IN_DURATION,
+                  ),
+                0,
+                1,
+              )
+            : 1;
+        const introWalkEase =
+          role === "introReeana"
+            ? introWalkRatio * introWalkRatio * (3 - 2 * introWalkRatio)
+            : 1;
+        const basePoint =
+          role === "player"
+            ? {
+                x: focusActors.length > 1 ? playerStageX : centerX,
+                y: stageBaseY,
+              }
+            : role === "introReeana"
+              ? {
+                  x:
+                    bossStageX +
+                    lerp(
+                      clamp(state.viewport.width * 0.26, 180, 320),
+                      0,
+                      introWalkEase,
+                    ),
+                  y: stageBaseY + 10,
+                }
+              : role === "defeatedReeana" ||
+                  role === "summonReeana"
+                ? {
+                    x: bossStageX,
+                    y: stageBaseY + 10,
+                  }
+                : {
+                    x: centerX,
+                    y: stageBaseY,
+                  };
+        const point =
+          role === "player"
+            ? {
+                x: basePoint.x,
+                y: basePoint.y + Math.sin(effect.age * 1.8) * 1.2,
+              }
+            : role === "introReeana"
+              ? {
+                  x: basePoint.x,
+                  y:
+                    basePoint.y +
+                    Math.sin(actor.sceneLoopTime * 7.2) *
+                      lerp(0.2, 1.4, 1 - introWalkRatio),
+                }
+              : basePoint;
+        const projectionScale =
+          role === "player" ? sceneScale : Math.min(1.28, sceneScale * 1.04);
+        const drawState = getDialogueSceneActorDrawState(actor, role);
+        return {
+          actor,
+          role,
+          point,
+          projectionScale,
+          drawState,
+        };
+      })
+      .sort(
+        (a, b) =>
+          getDrawSortValue(a.actor.x, a.actor.y) -
+          getDrawSortValue(b.actor.x, b.actor.y),
+      );
+  }
+
+  function getReeanaTransformationBurstState(effect, reeanaEntry = null) {
+    if (!effect) {
+      return null;
+    }
+
+    const resolvedEntry =
+      reeanaEntry ||
+      buildDialogueSceneFocusEntries(effect).find(
+        (entry) => entry.role === "defeatedReeana",
+      ) ||
+      null;
+    if (!resolvedEntry) {
+      return null;
     }
 
     const transition = effect.transition;
     const transitionActive = transition?.speakerKey === "reeana";
-    const transformedHold = reeanaEntry.actor.sceneTransformed && !transitionActive;
+    const transformedHold =
+      resolvedEntry.actor.sceneTransformed && !transitionActive;
     if (!transitionActive && !transformedHold) {
-      return;
+      return null;
     }
 
-    const animation = reeanaEntry.drawState?.animation || getAnimation(reeanaEntry.actor);
+    const animation =
+      resolvedEntry.drawState?.animation || getAnimation(resolvedEntry.actor);
     if (!animation) {
-      return;
+      return null;
     }
 
-    const projectionScale = reeanaEntry.projectionScale;
+    const projectionScale = resolvedEntry.projectionScale;
     const drawScale = animation.scale * projectionScale;
     const footY =
-      reeanaEntry.point.y + (isRailStage() ? 12 * projectionScale : TILE_H * 0.64);
+      resolvedEntry.point.y +
+      (isRailStage() ? 12 * projectionScale : TILE_H * 0.64);
     const drawY = footY - animation.anchor.y * drawScale;
-    const originX = reeanaEntry.point.x;
+    const originX = resolvedEntry.point.x;
     const originY =
       drawY +
       animation.frameHeight *
         drawScale *
         (
-          reeanaEntry.actor.sceneMode === "transformLoop" ||
-          reeanaEntry.actor.sceneMode === "transformFlicker"
+          resolvedEntry.actor.sceneMode === "transformLoop" ||
+          resolvedEntry.actor.sceneMode === "transformFlicker"
             ? 0.34
             : 0.3
         );
+    const transitionRatio = transitionActive
+      ? clamp(transition.age / Math.max(0.01, transition.duration), 0, 1)
+      : 0;
+    const heatBuild = transitionActive
+      ? smoothStepRange(
+          REEANA_TRANSFORM_HEAT_TIMING.chargeStart,
+          REEANA_TRANSFORM_HEAT_TIMING.snap,
+          transitionRatio,
+        )
+      : 0;
+    const snapSurge = transitionActive
+      ? easedPulse(transitionRatio, REEANA_TRANSFORM_HEAT_TIMING.snap, 0.16)
+      : 0;
+    const explosionSurge = transitionActive
+      ? easedPulse(transitionRatio, REEANA_TRANSFORM_HEAT_TIMING.explosion, 0.14)
+      : 0;
+    const transitionHeatSurge = transitionActive
+      ? clamp(snapSurge * 0.5 + explosionSurge * 0.95, 0, 1.25)
+      : 0;
+    const transitionCooldown = transitionActive
+      ? smoothStepRange(REEANA_TRANSFORM_HEAT_TIMING.settle, 1, transitionRatio)
+      : 0;
     const transitionIntensity = transitionActive
-      ? easeOutCubic(clamp(transitionRatio * 1.08, 0, 1))
+      ? clamp(
+          (0.12 + heatBuild * 0.62 + transitionHeatSurge * 0.5) *
+            lerp(1, 0.72, transitionCooldown),
+          0,
+          1.24,
+        )
+      : 0;
+    const transitionDuration = transition?.duration || 5.82;
+    const postTransformAge = transformedHold
+      ? Math.max(
+          0,
+          (resolvedEntry.actor.sceneLoopTime || 0) - transitionDuration * 0.02,
+        )
+      : 0;
+    const residualHeat = transformedHold
+      ? Math.exp(-postTransformAge * 1.12)
       : 0;
     const sustainIntensity = transformedHold
-      ? 0.18 + (Math.sin(effect.age * 5.8) + 1) * 0.05
+      ? clamp(
+          0.28 +
+            residualHeat * 0.42 +
+            (Math.sin(effect.age * 5.8) + 1) * 0.035,
+          0,
+          0.76,
+        )
       : 0;
     const intensity = Math.max(transitionIntensity, sustainIntensity);
     if (intensity <= 0.01) {
-      return;
+      return null;
     }
 
     const whitePulse = transitionActive
-      ? 0.55 + Math.max(0, Math.sin(transition.age * 26.5)) * 0.45
-      : 0.38 + (Math.sin(effect.age * 8.2) + 1) * 0.08;
+      ? clamp(
+          0.38 +
+            heatBuild * 0.18 +
+            transitionHeatSurge * 0.42 +
+            Math.max(0, Math.sin(transition.age * 26.5)) * 0.16,
+          0,
+          1.18,
+        )
+      : 0.34 +
+        residualHeat * 0.18 +
+        (Math.sin(effect.age * 8.2) + 1) * 0.055;
     const pinkPulse = transitionActive
-      ? 0.46 + Math.max(0, Math.sin(transition.age * 20.4 + 1.2)) * 0.54
-      : 0.34 + (Math.sin(effect.age * 6.6 + 1.1) + 1) * 0.07;
+      ? clamp(
+          0.34 +
+            heatBuild * 0.14 +
+            transitionHeatSurge * 0.46 +
+            Math.max(0, Math.sin(transition.age * 20.4 + 1.2)) * 0.16,
+          0,
+          1.16,
+        )
+      : 0.31 +
+        residualHeat * 0.16 +
+        (Math.sin(effect.age * 6.6 + 1.1) + 1) * 0.05;
     const reach = Math.hypot(
       Math.max(originX, state.viewport.width - originX),
       Math.max(originY, state.viewport.height - originY),
@@ -10742,8 +13431,1669 @@
       (40 + intensity * 64) * projectionScale * (0.96 + pinkPulse * 0.18);
     const shellHeight =
       (96 + intensity * 168) * projectionScale * (0.94 + whitePulse * 0.16);
-    const coreWidth = shellWidth * 0.68;
-    const coreHeight = shellHeight * 0.64;
+
+    return {
+      entry: resolvedEntry,
+      animation,
+      transitionActive,
+      transformedHold,
+      transitionRatio,
+      transitionIntensity,
+      sustainIntensity,
+      intensity,
+      heatSurge: transitionActive ? transitionHeatSurge : residualHeat * 0.72,
+      residualHeat,
+      postTransformAge,
+      projectionScale,
+      originX,
+      originY,
+      footY,
+      whitePulse,
+      pinkPulse,
+      reach,
+      shellWidth,
+      shellHeight,
+      coreWidth: shellWidth * 0.68,
+      coreHeight: shellHeight * 0.64,
+    };
+  }
+
+  function lerpMetricRange(range, progress) {
+    return lerp(range.start, range.peak, clamp(progress, 0, 1));
+  }
+
+  function buildReeanaAuraParticleMetrics(progress = 0) {
+    return {
+      fireA: new Float32Array([
+        lerpMetricRange(REEANA_AURA_PARTICLE_SOURCE.fireEmitRate, progress),
+        lerpMetricRange(REEANA_AURA_PARTICLE_SOURCE.fireSize, progress),
+        lerpMetricRange(REEANA_AURA_PARTICLE_SOURCE.fireSizeVariance, progress),
+        lerpMetricRange(
+          REEANA_AURA_PARTICLE_SOURCE.fireEmitAngleVariance,
+          progress,
+        ),
+      ]),
+      fireB: new Float32Array([
+        lerpMetricRange(REEANA_AURA_PARTICLE_SOURCE.fireSpeed, progress),
+        lerpMetricRange(
+          REEANA_AURA_PARTICLE_SOURCE.fireSpeedVariance,
+          progress,
+        ),
+        lerpMetricRange(REEANA_AURA_PARTICLE_SOURCE.fireDeathSpeed, progress),
+        lerpMetricRange(
+          REEANA_AURA_PARTICLE_SOURCE.windTurbulance,
+          progress,
+        ),
+      ]),
+      sparkA: new Float32Array([
+        lerpMetricRange(REEANA_AURA_PARTICLE_SOURCE.sparkEmitRate, progress),
+        lerpMetricRange(REEANA_AURA_PARTICLE_SOURCE.sparkSize, progress),
+        lerpMetricRange(
+          REEANA_AURA_PARTICLE_SOURCE.sparkSizeVariance,
+          progress,
+        ),
+        lerpMetricRange(REEANA_AURA_PARTICLE_SOURCE.sparkSpeed, progress),
+      ]),
+      sparkB: new Float32Array([
+        lerpMetricRange(
+          REEANA_AURA_PARTICLE_SOURCE.sparkSpeedVariance,
+          progress,
+        ),
+        lerpMetricRange(REEANA_AURA_PARTICLE_SOURCE.sparkDeathSpeed, progress),
+        lerpMetricRange(
+          REEANA_AURA_PARTICLE_SOURCE.fireTriangleness,
+          progress,
+        ),
+        0,
+      ]),
+    };
+  }
+
+  function getReeanaTransformationOverlayData(burstState = null) {
+    if (!burstState) {
+      return {
+        active: 0,
+        intensity: 0,
+        pulse: 0,
+        idlePulse: 0,
+        eruption: 0,
+        heatSurge: 0,
+        residualHeat: 0,
+        dumpPulse: 0,
+        dumpDirection: 0,
+        darkEnergy: 0,
+        explosionCloud: 0,
+        finalAura: false,
+        flashTrailPower: 0,
+        flashTrailStart: null,
+        flashTrailEnd: null,
+        progress: 0,
+        origin: { x: 0, y: 0 },
+        footOrigin: { x: 0, y: 0 },
+        shell: { x: 1, y: 1 },
+        transformedHold: false,
+        particleMetrics: buildReeanaAuraParticleMetrics(0),
+      };
+    }
+
+    const residualHeat = clamp(burstState.residualHeat || 0, 0, 1);
+    const heatSurge = clamp(burstState.heatSurge || 0, 0, 1.4);
+    const progress = burstState.transitionActive
+      ? burstState.transitionRatio
+      : lerp(0.72, 0.9, residualHeat);
+    const metricCooldown = burstState.transitionActive
+      ? smoothStepRange(REEANA_TRANSFORM_HEAT_TIMING.settle, 1, progress)
+      : 0;
+    const metricProgress = burstState.transitionActive
+      ? clamp(
+          progress * 0.76 + heatSurge * 0.42 - metricCooldown * 0.18,
+          0,
+          1,
+        )
+      : progress;
+    const dumpWave = burstState.transformedHold
+      ? Math.sin(state.time * 5.4)
+      : 0;
+    const dumpPulse = burstState.transformedHold
+      ? Math.pow(Math.max(0, dumpWave), 1.7)
+      : 0;
+    const dumpDirection = burstState.transformedHold
+      ? Math.sin(state.time * 2.7 + residualHeat * 1.4)
+      : 0;
+    const idlePulse = burstState.transformedHold
+      ? 0.22 + residualHeat * 0.28 + dumpPulse * 0.52
+      : 0;
+    const particleMetrics = buildReeanaAuraParticleMetrics(metricProgress);
+    if (burstState.transformedHold) {
+      particleMetrics.fireA[0] *= 0.86 + dumpPulse * 0.72;
+      particleMetrics.fireB[0] *= 0.92 + dumpPulse * 0.26;
+      particleMetrics.sparkB[2] = clamp(
+        particleMetrics.sparkB[2] * (0.8 + dumpPulse * 0.68),
+        REEANA_AURA_PARTICLE_SOURCE.fireTriangleness.start,
+        REEANA_AURA_PARTICLE_SOURCE.fireTriangleness.peak,
+      );
+    }
+
+    return {
+      active: 1,
+      intensity: clamp(
+        0.32 +
+          burstState.transitionIntensity * 0.96 +
+          burstState.sustainIntensity * 0.84 +
+          heatSurge * 0.18,
+        0,
+        1.62,
+      ),
+      pulse: clamp(
+        Math.max(burstState.whitePulse, burstState.pinkPulse) +
+          heatSurge * 0.16,
+        0,
+        1.4,
+      ),
+      idlePulse,
+      eruption: heatSurge,
+      heatSurge,
+      residualHeat,
+      dumpPulse,
+      dumpDirection,
+      darkEnergy: 0,
+      explosionCloud: 0,
+      finalAura: false,
+      flashTrailPower: 0,
+      flashTrailStart: null,
+      flashTrailEnd: null,
+      progress,
+      origin: {
+        x: burstState.originX,
+        y: burstState.originY - burstState.shellHeight * 0.04,
+      },
+      footOrigin: {
+        x: burstState.originX,
+        y: burstState.footY - burstState.projectionScale * 8,
+      },
+      shell: {
+        x: burstState.shellWidth * (burstState.transformedHold ? 1.08 : 0.98),
+        y: burstState.shellHeight * (burstState.transformedHold ? 1.26 : 1.12),
+      },
+      transformedHold: burstState.transformedHold,
+      particleMetrics,
+    };
+  }
+
+  function getReeanaEndingSpoilerVisualState(effect, spoiler = null) {
+    if (!effect) {
+      return null;
+    }
+
+    const spoilerState = spoiler || getReeanaEndingSpoilerState(effect);
+    if (!spoilerState || spoilerState.spoilerElapsed < 0) {
+      return null;
+    }
+
+    const teaseAnimation = CUTSCENE_ANIMATIONS.reeanaStageTwoTease;
+    const finalLoopAnimation =
+      CUTSCENE_ANIMATIONS.reeanaStageTwoFinalLoop || teaseAnimation;
+    const finalLoopDelay = Math.max(0, effect.spoilerFinalLoopDelay || 0);
+    const escapeLoopDelay = Math.max(
+      finalLoopDelay,
+      effect.spoilerEscapeLoopDelay ?? Number.POSITIVE_INFINITY,
+    );
+    const useEscapeLoop = spoilerState.spoilerElapsed >= escapeLoopDelay;
+    const useFinalLoop =
+      !useEscapeLoop && spoilerState.spoilerElapsed >= finalLoopDelay;
+    const beatPhase = (spoilerState.spoilerElapsed * 1.06) % 1;
+    const beatPrimary = Math.exp(-Math.pow((beatPhase - 0.12) / 0.07, 2));
+    const beatSecondary = 0.72 * Math.exp(-Math.pow((beatPhase - 0.28) / 0.08, 2));
+    const heartbeat = clamp(beatPrimary + beatSecondary, 0, 1);
+    const revealProgress = easeOutCubic(spoilerState.spoilerRevealProgress);
+    const baseScale = clamp(
+      Math.min(state.viewport.width / 1260, state.viewport.height / 720),
+      0.9,
+      1.18,
+    );
+    const escapeElapsed = useEscapeLoop
+      ? Math.max(0, spoilerState.spoilerElapsed - escapeLoopDelay)
+      : 0;
+    const escapeFadeStepDuration = Math.max(
+      0.001,
+      effect.spoilerEscapeFadeStepDuration || 0.12,
+    );
+    const escapeFadeDuration = Math.max(
+      escapeFadeStepDuration * 100,
+      effect.spoilerEscapeFadeDuration || 12,
+    );
+    const escapeStepLoss = useEscapeLoop
+      ? Math.floor(escapeElapsed / escapeFadeStepDuration) * 0.01
+      : 0;
+    const escapeAlpha = useEscapeLoop ? clamp(1 - escapeStepLoss, 0, 1) : 1;
+    const escapeProgress = useEscapeLoop
+      ? clamp(escapeElapsed / escapeFadeDuration, 0, 1)
+      : 0;
+    const revealAlpha = revealProgress * escapeAlpha;
+    const currentScale =
+      baseScale *
+      (useEscapeLoop ? lerp(1, 0.34, easeInCubic(escapeProgress)) : 1);
+    const spriteRise = (1 - revealProgress) * 20;
+
+    return {
+      spoiler: spoilerState,
+      useFinalLoop,
+      useEscapeLoop,
+      heartbeat,
+      revealProgress,
+      revealAlpha,
+      escapeProgress,
+      currentScale,
+      point: {
+        x:
+          state.viewport.width * 0.5 +
+          (useEscapeLoop ? lerp(0, 26, easeInCubic(escapeProgress)) : 0),
+        y:
+          state.viewport.height * 0.708 +
+          spriteRise +
+          (useEscapeLoop ? lerp(0, -132, easeInCubic(escapeProgress)) : 0),
+      },
+    };
+  }
+
+  function getReeanaEndingDefeatExplosionOverlayData(effect) {
+    if (!effect?.actor) {
+      return null;
+    }
+
+    const blastStart = effect.flashStart - 0.08;
+    const blastEnd = effect.flashEnd + 1.35;
+    if (effect.age < blastStart || effect.age > blastEnd) {
+      return null;
+    }
+
+    const blastProgress = clamp(
+      (effect.age - effect.flashStart) /
+        Math.max(0.0001, effect.flashEnd - effect.flashStart),
+      0,
+      1,
+    );
+    const blastRise = easeOutCubic(
+      clamp(
+        (effect.age - effect.flashStart) /
+          Math.max(0.0001, effect.flashPeak - effect.flashStart),
+        0,
+        1,
+      ),
+    );
+    const blastFall =
+      1 -
+      clamp(
+        (effect.age - effect.flashPeak) /
+          Math.max(0.0001, effect.flashEnd - effect.flashPeak),
+        0,
+        1,
+      );
+    const smolderAge = Math.max(0, effect.age - effect.flashEnd);
+    const smolder = Math.exp(-smolderAge * 1.08);
+    const blastPresence = clamp(
+      Math.max(blastRise * clamp(blastFall, 0, 1), smolder * 0.48),
+      0,
+      1.2,
+    );
+    if (blastPresence <= 0.02) {
+      return null;
+    }
+
+    const actorPoint = isoToScreen(effect.actor.x, effect.actor.y);
+    const projectionScale = getProjectionScale(effect.actor.y);
+    const blastEase = easeOutCubic(blastProgress);
+    const metricsProgress = clamp(0.82 + blastRise * 0.18 + smolder * 0.04, 0, 1);
+    const particleMetrics = buildReeanaAuraParticleMetrics(metricsProgress);
+    const explosionCloud = clamp(0.36 + blastRise * 1.08 + smolder * 0.38, 0, 1.5);
+
+    particleMetrics.fireA[0] *= 1.08 + explosionCloud * 1.42;
+    particleMetrics.fireA[1] *= 1.04 + blastEase * 0.28;
+    particleMetrics.fireA[3] = Math.min(
+      Math.PI / 2,
+      particleMetrics.fireA[3] * (1.04 + explosionCloud * 0.22),
+    );
+    particleMetrics.fireB[0] *= 1.12 + explosionCloud * 0.34;
+    particleMetrics.fireB[1] *= 1.04 + explosionCloud * 0.18;
+    particleMetrics.fireB[2] *= lerp(0.88, 0.54, Math.min(1, smolder));
+    particleMetrics.sparkA[0] *= 1.2 + explosionCloud * 1.1;
+    particleMetrics.sparkA[3] *= 1.12 + explosionCloud * 0.42;
+    particleMetrics.sparkB[2] = clamp(
+      particleMetrics.sparkB[2] * (1.0 + explosionCloud * 0.42),
+      REEANA_AURA_PARTICLE_SOURCE.fireTriangleness.start,
+      REEANA_AURA_PARTICLE_SOURCE.fireTriangleness.peak,
+    );
+
+    return {
+      active: 1,
+      intensity: clamp(0.34 + blastPresence * 1.18 + smolder * 0.18, 0, 1.72),
+      pulse: clamp(0.48 + blastRise * 0.72 + smolder * 0.18, 0, 1.45),
+      idlePulse: 0.2 + smolder * 0.5,
+      eruption: explosionCloud,
+      heatSurge: explosionCloud,
+      residualHeat: clamp(0.34 + smolder * 0.56, 0, 1),
+      dumpPulse: clamp(blastRise * 0.9 + smolder * 0.34, 0, 1.25),
+      dumpDirection: Math.sin(state.time * 2.8),
+      darkEnergy: 0.16,
+      explosionCloud,
+      finalAura: false,
+      flashTrailPower: 0,
+      flashTrailStart: null,
+      flashTrailEnd: null,
+      progress: metricsProgress,
+      origin: {
+        x: actorPoint.x,
+        y: actorPoint.y - (62 + blastEase * 92) * projectionScale,
+      },
+      footOrigin: {
+        x: actorPoint.x,
+        y: actorPoint.y + 4 * projectionScale,
+      },
+      shell: {
+        x: (72 + blastEase * 236 + smolder * 72) * projectionScale,
+        y: (146 + blastEase * 318 + smolder * 108) * projectionScale,
+      },
+      transformedHold: false,
+      particleMetrics,
+    };
+  }
+
+  function getReeanaEndingFinalAuraOverlayData(effect, spoiler = null) {
+    const visual = getReeanaEndingSpoilerVisualState(effect, spoiler);
+    if (!visual) {
+      return null;
+    }
+
+    const escapeFade = visual.useEscapeLoop
+      ? 1 - easeInCubic(visual.escapeProgress)
+      : 1;
+    const auraPresence = visual.revealAlpha * clamp(escapeFade, 0, 1);
+    if (auraPresence <= 0.02) {
+      return null;
+    }
+
+    const loopPower = visual.useFinalLoop || visual.useEscapeLoop
+      ? 1
+      : clamp(visual.spoiler.spoilerElapsed / Math.max(0.001, effect.spoilerFinalLoopDelay || 1), 0, 1);
+    const heartbeat = visual.heartbeat;
+    const pulseWave = Math.pow(Math.max(0, Math.sin(state.time * 5.9)), 1.5);
+    const particleMetrics = buildReeanaAuraParticleMetrics(1);
+    const energy = auraPresence * (0.74 + loopPower * 0.42);
+
+    particleMetrics.fireA[0] *= 1.32 + energy * 1.22 + heartbeat * 0.42;
+    particleMetrics.fireA[1] *= 1.1 + loopPower * 0.18;
+    particleMetrics.fireA[3] = Math.min(
+      Math.PI / 2,
+      particleMetrics.fireA[3] * (1.08 + heartbeat * 0.14),
+    );
+    particleMetrics.fireB[0] *= 1.26 + energy * 0.34;
+    particleMetrics.fireB[1] *= 1.04 + heartbeat * 0.2;
+    particleMetrics.fireB[2] *= 0.72;
+    particleMetrics.fireB[3] *= 1.55;
+    particleMetrics.sparkA[0] *= 1.2 + energy * 1.18;
+    particleMetrics.sparkA[1] *= 1.18;
+    particleMetrics.sparkA[3] *= 1.34;
+    particleMetrics.sparkB[2] = REEANA_AURA_PARTICLE_SOURCE.fireTriangleness.peak;
+
+    return {
+      active: 1,
+      intensity: clamp(0.82 + energy * 0.82 + heartbeat * 0.22, 0, 1.9),
+      pulse: clamp(0.56 + heartbeat * 0.48 + pulseWave * 0.26, 0, 1.55),
+      idlePulse: clamp(0.72 + energy * 0.46 + heartbeat * 0.28, 0, 1.8),
+      eruption: clamp(0.46 + heartbeat * 0.56 + pulseWave * 0.28, 0, 1.4),
+      heatSurge: clamp(0.54 + heartbeat * 0.58 + pulseWave * 0.26, 0, 1.4),
+      residualHeat: clamp(0.78 + energy * 0.22, 0, 1),
+      dumpPulse: clamp(0.32 + heartbeat * 0.72 + pulseWave * 0.28, 0, 1.35),
+      dumpDirection: Math.sin(state.time * 2.2 + heartbeat * 1.6),
+      darkEnergy: 1,
+      explosionCloud: 0,
+      finalAura: true,
+      flashTrailPower: 0,
+      flashTrailStart: null,
+      flashTrailEnd: null,
+      progress: 1,
+      origin: {
+        x: visual.point.x,
+        y: visual.point.y - 138 * visual.currentScale,
+      },
+      footOrigin: {
+        x: visual.point.x,
+        y: visual.point.y + 8 * visual.currentScale,
+      },
+      shell: {
+        x:
+          196 *
+          visual.currentScale *
+          (1 + heartbeat * 0.12) *
+          lerp(0.84, 1.0, visual.revealProgress),
+        y:
+          382 *
+          visual.currentScale *
+          (1 + heartbeat * 0.1) *
+          lerp(0.84, 1.0, visual.revealProgress),
+      },
+      transformedHold: true,
+      particleMetrics,
+    };
+  }
+
+  function getReeanaEndingVictoryOverlayData(effect = getReeanaEndingVictoryEffect()) {
+    if (!effect) {
+      return getReeanaTransformationOverlayData(null);
+    }
+
+    const spoiler = getReeanaEndingSpoilerState(effect);
+    const finalAura = getReeanaEndingFinalAuraOverlayData(effect, spoiler);
+    if (finalAura) {
+      return finalAura;
+    }
+
+    const defeatExplosion = getReeanaEndingDefeatExplosionOverlayData(effect);
+    if (defeatExplosion) {
+      return defeatExplosion;
+    }
+
+    return getReeanaTransformationOverlayData(null);
+  }
+
+  function findActiveReeanaBattleActor() {
+    if (state.phase !== "playing" || !state.stage || !isRailStage()) {
+      return null;
+    }
+
+    const candidates = state.enemies.filter(
+      (enemy) =>
+        isReeanaStageOne(enemy) &&
+        !enemy.remove &&
+        !enemy.dying &&
+        enemy.hp > 0,
+    );
+    if (!candidates.length) {
+      return null;
+    }
+
+    candidates.sort((a, b) => {
+      const priority = (enemy) =>
+        (enemy.flashStepActive ? 0 : 0.4) +
+        (
+          enemy.animState === "stageOneCharge" ||
+          enemy.animState === "stageOneSpecial"
+            ? 0
+            : 0.2
+        ) +
+        (enemy.summonWaveActive ? 0.1 : 0.3);
+      return priority(a) - priority(b);
+    });
+    return candidates[0];
+  }
+
+  function getReeanaActorAuraGeometry(actor) {
+    const animation = getAnimation(actor);
+    const point = isoToScreen(actor.x, actor.y);
+    const projectionScale = getProjectionScale(actor.y);
+    const footY =
+      point.y +
+      (isRailStage() ? 12 * projectionScale : TILE_H * 0.64);
+    if (!animation) {
+      return {
+        point,
+        projectionScale,
+        originX: point.x,
+        originY: point.y - 46 * projectionScale,
+        footY,
+      };
+    }
+
+    const drawScale = animation.scale * projectionScale;
+    const drawY = footY - animation.anchor.y * drawScale;
+    return {
+      point,
+      projectionScale,
+      originX: point.x,
+      originY: drawY + animation.frameHeight * drawScale * 0.34,
+      footY,
+    };
+  }
+
+  function getReeanaFlashTrailScreenData(actor, flashPower) {
+    if (flashPower <= 0.01) {
+      return { start: null, end: null };
+    }
+
+    if (actor.flashStepActive && actor.flashStepFrom && actor.flashStepTo) {
+      return {
+        start: isoToScreen(actor.flashStepFrom.x, actor.flashStepFrom.y),
+        end: isoToScreen(actor.flashStepTo.x, actor.flashStepTo.y),
+      };
+    }
+
+    const oldestAfterimage = actor.afterimages?.[0];
+    if (!oldestAfterimage) {
+      return { start: null, end: null };
+    }
+
+    return {
+      start: isoToScreen(oldestAfterimage.x, oldestAfterimage.y),
+      end: isoToScreen(actor.x, actor.y),
+    };
+  }
+
+  function getReeanaBattleAuraOverlayData() {
+    const actor = findActiveReeanaBattleActor();
+    if (!actor) {
+      return getReeanaTransformationOverlayData(null);
+    }
+
+    const chargeActive = actor.animState === "stageOneCharge";
+    const specialActive = actor.animState === "stageOneSpecial";
+    const chargeRatio = chargeActive
+      ? clamp(
+          actor.animTime / Math.max(0.01, getAnimationDuration(actor, actor.animState, 0.95)),
+          0,
+          1,
+        )
+      : 0;
+    const specialRatio = specialActive
+      ? clamp(
+          actor.animTime / Math.max(0.01, getAnimationDuration(actor, actor.animState, 0.85)),
+          0,
+          1,
+        )
+      : 0;
+    const flashRatio = actor.flashStepActive
+      ? clamp(
+          actor.flashStepElapsed / Math.max(0.01, actor.flashStepDuration || 0.52),
+          0,
+          1,
+        )
+      : 0;
+    const afterimagePower = clamp((actor.afterimages?.length || 0) / 10, 0, 1);
+    const flashPower = Math.max(
+      actor.flashStepActive ? 0.42 + Math.sin(flashRatio * Math.PI) * 0.58 : 0,
+      afterimagePower * 0.42,
+    );
+    const chargePulse = chargeActive
+      ? 0.36 + chargeRatio * 0.58 + Math.max(0, Math.sin(state.time * 7.6)) * 0.16
+      : 0;
+    const specialPulse = specialActive
+      ? 0.44 + Math.sin(Math.min(1, specialRatio) * Math.PI) * 0.56
+      : 0;
+    const dumpPulse = clamp(
+      Math.max(
+        chargePulse * 0.72,
+        specialPulse,
+        flashPower * 0.84,
+        Math.pow(Math.max(0, Math.sin(state.time * 5.2)), 1.8) * 0.28,
+      ),
+      0,
+      1.25,
+    );
+    const residualHeat = clamp(
+      0.28 + chargeRatio * 0.42 + specialPulse * 0.34 + flashPower * 0.26,
+      0,
+      1,
+    );
+    const heatSurge = clamp(
+      chargeRatio * 0.72 + specialPulse * 0.86 + flashPower * 0.58,
+      0,
+      1.4,
+    );
+    const progress = clamp(
+      0.7 + chargeRatio * 0.16 + specialPulse * 0.14 + flashPower * 0.08,
+      0,
+      1,
+    );
+    const particleMetrics = buildReeanaAuraParticleMetrics(progress);
+    particleMetrics.fireA[0] *= 0.66 + dumpPulse * 0.64 + flashPower * 0.34;
+    particleMetrics.fireB[0] *= 0.84 + dumpPulse * 0.22 + flashPower * 0.32;
+    particleMetrics.fireA[3] = Math.min(
+      Math.PI / 2,
+      particleMetrics.fireA[3] * (0.84 + dumpPulse * 0.34 + flashPower * 0.18),
+    );
+    particleMetrics.sparkB[2] = clamp(
+      particleMetrics.sparkB[2] * (0.72 + dumpPulse * 0.82 + flashPower * 0.34),
+      REEANA_AURA_PARTICLE_SOURCE.fireTriangleness.start,
+      REEANA_AURA_PARTICLE_SOURCE.fireTriangleness.peak,
+    );
+
+    const geometry = getReeanaActorAuraGeometry(actor);
+    const trail = getReeanaFlashTrailScreenData(actor, flashPower);
+    const movementDirection =
+      actor.flashStepActive && actor.flashStepFrom && actor.flashStepTo
+        ? Math.sign(actor.flashStepTo.x - actor.flashStepFrom.x)
+        : Math.sign(actor.vx || 0);
+    const projectionScale = geometry.projectionScale;
+
+    return {
+      active: 1,
+      intensity: clamp(
+        0.28 + residualHeat * 0.34 + chargeRatio * 0.48 + specialPulse * 0.58 + flashPower * 0.38,
+        0,
+        1.35,
+      ),
+      pulse: clamp(
+        0.42 + dumpPulse * 0.48 + Math.max(0, Math.sin(state.time * 8.8)) * 0.12,
+        0,
+        1.25,
+      ),
+      idlePulse: 0.18 + residualHeat * 0.28 + dumpPulse * 0.52,
+      eruption: heatSurge,
+      heatSurge,
+      residualHeat,
+      dumpPulse,
+      dumpDirection: movementDirection || Math.sin(state.time * 2.6),
+      darkEnergy: 0,
+      explosionCloud: 0,
+      finalAura: false,
+      flashTrailPower: flashPower,
+      flashTrailStart: trail.start,
+      flashTrailEnd: trail.end,
+      progress,
+      origin: {
+        x: geometry.originX,
+        y: geometry.originY - 6 * projectionScale,
+      },
+      footOrigin: {
+        x: geometry.originX,
+        y: geometry.footY - 7 * projectionScale,
+      },
+      shell: {
+        x: (42 + chargeRatio * 20 + specialPulse * 16 + flashPower * 18) * projectionScale,
+        y: (112 + chargeRatio * 58 + specialPulse * 64 + flashPower * 38) * projectionScale,
+      },
+      transformedHold: true,
+      particleMetrics,
+    };
+  }
+
+  function getActiveReeanaAuraOverlayData(
+    reeanaTransformationBurstState = null,
+  ) {
+    const burstState =
+      reeanaTransformationBurstState ||
+      getReeanaTransformationBurstState(getDialogueSceneEffect());
+    if (burstState) {
+      return getReeanaTransformationOverlayData(burstState);
+    }
+    const endingAura = getReeanaEndingVictoryOverlayData();
+    if (endingAura.active) {
+      return endingAura;
+    }
+    return getReeanaBattleAuraOverlayData();
+  }
+
+  function getReeanaAuraSequenceProfile(reeanaAuraData) {
+    const progress = clamp(reeanaAuraData?.progress || 0, 0, 1);
+    const idlePulse = clamp(reeanaAuraData?.idlePulse || 0, 0, 1.8);
+    const eruption = clamp(reeanaAuraData?.eruption || 0, 0, 1.4);
+    const residualHeat = clamp(reeanaAuraData?.residualHeat || 0, 0, 1);
+    const dumpPulse = clamp(reeanaAuraData?.dumpPulse || 0, 0, 1);
+    const darkEnergy = clamp(reeanaAuraData?.darkEnergy || 0, 0, 1);
+    const explosionCloud = clamp(reeanaAuraData?.explosionCloud || 0, 0, 1.5);
+    const finalAura = Boolean(reeanaAuraData?.finalAura);
+    if (reeanaAuraData?.transformedHold) {
+      const pulse = clamp(idlePulse / 0.9, 0, 1);
+      const heat = clamp(
+        0.3 + pulse * 0.22 + residualHeat * 0.42 + eruption * 0.16,
+        0,
+        1.25,
+      );
+      return {
+        fireSpeedMood:
+          lerp(0.86, 1.06, heat) + dumpPulse * 0.24 + darkEnergy * 0.26,
+        fireSpreadMood:
+          lerp(0.58, 0.88, heat) + dumpPulse * 0.3 + darkEnergy * 0.18,
+        fireAngleMood:
+          lerp(0.82, 1.12, heat) + dumpPulse * 0.22 + darkEnergy * 0.14,
+        fireEmitBoost:
+          lerp(1.02, 1.36, heat) + dumpPulse * 0.46 + darkEnergy * 0.72,
+        fireDeathMul: lerp(1.08, 0.82, heat) * lerp(1, 0.86, dumpPulse),
+        fireTrianglenessMul:
+          lerp(0.9, 1.18, heat) + dumpPulse * 0.42 + darkEnergy * 0.34,
+        flameBias: lerp(0.44, 0.6, heat) + dumpPulse * 0.08 + darkEnergy * 0.12,
+        shoulderChance:
+          lerp(0.12, 0.22, heat) + dumpPulse * 0.08 + darkEnergy * 0.08,
+        heartSpeedMood: lerp(0.82, 1.22, heat) * lerp(1, 0.72, darkEnergy),
+        heartEmitBoost:
+          (lerp(0.18, 0.86, residualHeat) + pulse * 0.08) *
+          lerp(1, 0.22, darkEnergy) *
+          (finalAura ? 0.12 : 1),
+        heartDeathMul: lerp(4.6, 1.35, residualHeat),
+        heartLift: lerp(1.2, 1.46, heat),
+        sparkSpeedMood: lerp(0.72, 1.08, heat) + darkEnergy * 0.34,
+        sparkEmitBoost: lerp(0.5, 0.94, heat) + darkEnergy * 0.68,
+        sparkDeathMul: lerp(1, 0.84, heat) * lerp(1, 0.72, darkEnergy),
+        windStrengthMul:
+          lerp(0.86, 1.12, heat) + dumpPulse * 0.36 + darkEnergy * 0.72,
+        damping: lerp(0.988, 0.972, heat) - dumpPulse * 0.006,
+      };
+    }
+
+    const charge = easeOutCubic(progress);
+    const settle = smoothStepRange(
+      REEANA_TRANSFORM_HEAT_TIMING.settle,
+      1,
+      progress,
+    );
+    return {
+      fireSpeedMood:
+        lerp(0.78, 1.2, charge) +
+        eruption * 1.04 +
+        explosionCloud * 0.28 -
+        settle * 0.16,
+      fireSpreadMood:
+        0.72 + charge * 0.86 + eruption * 0.5 + explosionCloud * 0.48 - settle * 0.18,
+      fireAngleMood:
+        0.88 + charge * 0.86 + eruption * 0.36 + explosionCloud * 0.22 - settle * 0.12,
+      fireEmitBoost: clamp(
+        0.58 + charge * 0.94 + eruption * 2.55 + explosionCloud * 1.18 - settle * 0.22,
+        0.5,
+        5.2,
+      ),
+      fireDeathMul: lerp(1.02, 0.66, charge) * lerp(1, 0.78, eruption / 1.4),
+      fireTrianglenessMul:
+        lerp(0.14, 0.5, charge) *
+        lerp(1, 0.82, eruption / 1.4) *
+        (1 + explosionCloud * 0.36),
+      flameBias: 0.42 + charge * 0.16 + eruption * 0.08 + explosionCloud * 0.12,
+      shoulderChance: 0.12 + eruption * 0.12 + explosionCloud * 0.06,
+      heartSpeedMood:
+        lerp(0.78, 1.18, charge) + eruption * 0.52 - settle * 0.08,
+      heartEmitBoost:
+        (0.68 + charge * 0.98 + eruption * 0.98 - settle * 0.16) *
+        lerp(1, 0.48, Math.min(1, explosionCloud)),
+      heartDeathMul: lerp(0.76, 0.52, charge),
+      heartLift: 1.12 + charge * 0.28 + eruption * 0.14,
+      sparkSpeedMood:
+        lerp(0.82, 1.2, charge) +
+        eruption * 0.78 +
+        explosionCloud * 0.44 -
+        settle * 0.08,
+      sparkEmitBoost:
+        0.48 + charge * 0.86 + eruption * 0.92 + explosionCloud * 0.82 - settle * 0.12,
+      sparkDeathMul: lerp(1, 0.84, charge),
+      windStrengthMul: 0.94 + eruption * 0.34 + explosionCloud * 0.56,
+      damping: lerp(0.994, 0.988, clamp(eruption, 0, 1)),
+    };
+  }
+
+  function createReeanaAuraSystem() {
+    return {
+      fire: [],
+      sparks: [],
+      hearts: [],
+      fireCarry: 0,
+      sparkCarry: 0,
+      heartCarry: 0,
+      lastTime: state.time,
+    };
+  }
+
+  function getReeanaAuraSystem() {
+    if (!fogRenderer.reeanaAuraSystem) {
+      fogRenderer.reeanaAuraSystem = createReeanaAuraSystem();
+    }
+    return fogRenderer.reeanaAuraSystem;
+  }
+
+  function resetReeanaAuraSystem() {
+    fogRenderer.reeanaAuraSystem = createReeanaAuraSystem();
+    return fogRenderer.reeanaAuraSystem;
+  }
+
+  function randomSpread(base, spread) {
+    return base + (Math.random() * 2 - 1) * spread;
+  }
+
+  function lerpColor(a, b, t) {
+    return {
+      r: lerp(a.r, b.r, t),
+      g: lerp(a.g, b.g, t),
+      b: lerp(a.b, b.b, t),
+    };
+  }
+
+  function getReeanaFireParticleColor(progress, heat = 0, edge = 0, darkEnergy = 0) {
+    const cool = { r: 0.18, g: 0.06, b: 1.0 };
+    const core = { r: 1.0, g: 0.04, b: 0.84 };
+    const hot = { r: 1.0, g: 0.78, b: 0.96 };
+    let color = lerpColor(cool, core, clamp(0.36 + heat * 0.72, 0, 1));
+    color = lerpColor(color, hot, Math.max(0, heat - 0.68) / 0.32);
+    color = lerpColor(color, cool, edge * 0.2 * (1 - progress * 0.16));
+    if (darkEnergy > 0) {
+      const darkCool = { r: 0.02, g: 0.0, b: 0.22 };
+      const darkCore = { r: 0.42, g: 0.02, b: 1.0 };
+      const darkHot = { r: 0.96, g: 0.4, b: 1.0 };
+      let darkColor = lerpColor(darkCool, darkCore, clamp(0.28 + heat * 0.82, 0, 1));
+      darkColor = lerpColor(darkColor, darkHot, Math.max(0, heat - 0.74) / 0.26);
+      color = lerpColor(color, darkColor, clamp(darkEnergy, 0, 1));
+    }
+    return color;
+  }
+
+  function spawnReeanaAuraFireParticle(system, reeanaAuraData, dpr = 1) {
+    const { fireA, fireB } = reeanaAuraData.particleMetrics;
+    const progress = clamp(reeanaAuraData.progress, 0, 1);
+    const intensity = clamp(reeanaAuraData.intensity, 0, 1.5);
+    const sequence = getReeanaAuraSequenceProfile(reeanaAuraData);
+    const originX = reeanaAuraData.origin.x * dpr;
+    const originY = reeanaAuraData.origin.y * dpr;
+    const footX = reeanaAuraData.footOrigin.x * dpr;
+    const footY = reeanaAuraData.footOrigin.y * dpr;
+    const shellX = Math.max(20, reeanaAuraData.shell.x * dpr);
+    const shellY = Math.max(36, reeanaAuraData.shell.y * dpr);
+    const sizeBase = fireA[1] * dpr;
+    const sizeVariance = fireA[2];
+    const angleVariance = fireA[3];
+    const idlePulse = clamp(reeanaAuraData.idlePulse || 0, 0, 1.8);
+    const heatSurge = clamp(
+      reeanaAuraData.heatSurge || reeanaAuraData.eruption || 0,
+      0,
+      1.4,
+    );
+    const residualHeat = clamp(reeanaAuraData.residualHeat || 0, 0, 1);
+    const dumpPulse = clamp(reeanaAuraData.dumpPulse || 0, 0, 1);
+    const dumpDirection = clamp(reeanaAuraData.dumpDirection || 0, -1, 1);
+    const flashTrailPower = clamp(reeanaAuraData.flashTrailPower || 0, 0, 1.2);
+    const darkEnergy = clamp(reeanaAuraData.darkEnergy || 0, 0, 1);
+    const explosionCloud = clamp(reeanaAuraData.explosionCloud || 0, 0, 1.5);
+    const holdHeat = clamp(idlePulse / 0.9 + residualHeat * 0.32, 0, 1);
+    const speedBase = fireB[0];
+    const speedVariance = fireB[1];
+    const chargeGrowth = reeanaAuraData.transformedHold ? 0 : progress;
+    const spreadBoost = sequence.fireSpreadMood;
+    const dynamicAngleVariance = Math.min(
+      Math.PI * 0.96,
+      angleVariance * spreadBoost * sequence.fireAngleMood,
+    );
+    const holdAura = reeanaAuraData.transformedHold;
+    const emitSpreadX =
+      shellX *
+      (holdAura
+        ? lerp(0.22, 0.36, holdHeat)
+        : lerp(0.52, 1.18, chargeGrowth) * spreadBoost);
+    const emitSpreadY = shellY * lerp(0.02, 0.09, progress);
+    const sideBias = Math.random() < 0.5 ? -1 : 1;
+    const bodyEmitter =
+      holdAura &&
+      Math.random() < lerp(0.48, 0.74, holdHeat);
+    const hasFlashTrail =
+      flashTrailPower > 0.04 &&
+      reeanaAuraData.flashTrailStart &&
+      reeanaAuraData.flashTrailEnd;
+    const trailEmitter =
+      hasFlashTrail && Math.random() < lerp(0.34, 0.72, flashTrailPower);
+    const cloudEmitter =
+      explosionCloud > 0.05 &&
+      !trailEmitter &&
+      Math.random() < lerp(0.2, 0.58, Math.min(1, explosionCloud));
+    const edgeLobe =
+      sideBias *
+      shellX *
+      lerp(0.18, holdAura ? 0.34 : 0.48, Math.pow(Math.random(), 0.68)) *
+      (holdAura ? lerp(0.26, 0.46, holdHeat) : 1.02 + progress * 0.38);
+    const rimEmitter =
+      holdAura &&
+      !bodyEmitter &&
+      !trailEmitter &&
+      Math.random() < lerp(0.16, 0.28, holdHeat) + dumpPulse * 0.08;
+    const shoulderEmitter =
+      !bodyEmitter &&
+      !trailEmitter &&
+      Math.random() <
+      sequence.shoulderChance;
+    const footEmitterX =
+      footX +
+      (holdAura
+        ? randomSpread(0, shellX * lerp(0.08, 0.16, holdHeat)) +
+          (rimEmitter ? edgeLobe : 0)
+        : randomSpread(0, emitSpreadX) * 0.44 + edgeLobe) +
+      Math.sin(state.time * 2.4 + Math.random() * TAU) * shellX * 0.02;
+    const bodyBand = Math.pow(Math.random(), 0.72);
+    const bodyEmitterX =
+      originX +
+      (holdAura
+        ? randomSpread(0, shellX * lerp(0.07, 0.18, holdHeat)) +
+          (Math.random() < 0.18 ? edgeLobe * 0.42 : 0)
+        : sideBias * shellX * lerp(0.08, 0.34, Math.random()) +
+          randomSpread(0, shellX * lerp(0.08, 0.16, holdHeat))) +
+      dumpDirection * dumpPulse * shellX * 0.06;
+    const bodyEmitterY =
+      lerp(footY + shellY * 0.02, originY - shellY * 0.52, bodyBand) +
+      randomSpread(0, shellY * 0.055);
+    const trailT = Math.random();
+    const trailStart = reeanaAuraData.flashTrailStart || { x: originX, y: originY };
+    const trailEnd = reeanaAuraData.flashTrailEnd || { x: originX, y: originY };
+    const trailDx = trailEnd.x - trailStart.x;
+    const trailDy = trailEnd.y - trailStart.y;
+    const trailDistance = Math.max(1, Math.hypot(trailDx, trailDy));
+    const trailDirX = trailDx / trailDistance;
+    const trailDirY = trailDy / trailDistance;
+    const trailBaseX =
+      lerp(trailStart.x, trailEnd.x, trailT) +
+      randomSpread(0, shellX * lerp(0.04, 0.12, flashTrailPower));
+    const trailBaseY =
+      lerp(trailStart.y, trailEnd.y, trailT) -
+      shellY * lerp(0.06, 0.34, Math.random()) +
+      randomSpread(0, shellY * 0.05);
+    const cloudBand = Math.pow(Math.random(), 0.58);
+    const cloudBaseX =
+      originX +
+      randomSpread(0, shellX * lerp(0.18, 0.72, cloudBand)) +
+      dumpDirection * dumpPulse * shellX * 0.08;
+    const cloudBaseY =
+      originY -
+      shellY * lerp(0.04, 0.42, Math.random()) +
+      randomSpread(0, shellY * 0.08);
+    const cloudOutward = Math.sign(cloudBaseX - originX) || sideBias;
+    const x = trailEmitter
+      ? trailBaseX
+      : cloudEmitter
+        ? cloudBaseX
+        : bodyEmitter
+          ? bodyEmitterX
+          : footEmitterX;
+    const y = trailEmitter
+      ? trailBaseY
+      : cloudEmitter
+        ? cloudBaseY
+        : bodyEmitter
+          ? bodyEmitterY
+          : (shoulderEmitter ? originY : footY) +
+            shellY * (shoulderEmitter ? -0.12 : 0.1) +
+            randomSpread(0, emitSpreadY);
+    const size = Math.max(
+      10 * dpr,
+      randomSpread(sizeBase * 1.08, sizeBase * sizeVariance * 0.9) *
+        lerp(0.96, 1.24, Math.random()),
+    );
+    const speed = Math.max(
+      24,
+      randomSpread(
+        speedBase * sequence.fireSpeedMood,
+        speedBase * speedVariance * 0.56 * sequence.fireSpeedMood,
+      ),
+    );
+    const angle = -Math.PI / 2 + randomSpread(0, dynamicAngleVariance);
+    const layerRoll = Math.random();
+    const layer =
+      layerRoll < 0.16
+        ? "base"
+        : layerRoll < 1 - sequence.flameBias
+          ? "mid"
+          : "lick";
+    const heatFloor = clamp(residualHeat * 0.16 + heatSurge * 0.24, 0, 0.48);
+    const heat = clamp(heatFloor + Math.random() * (1 - heatFloor), 0, 1);
+    const edge = Math.random();
+    const alpha =
+      (layer === "base" ? 0.12 : layer === "mid" ? 0.22 : 0.28) *
+      (0.9 + intensity * 0.14);
+    system.fire.push({
+      x,
+      y,
+      vx:
+        (trailEmitter
+          ? trailDirX * speed * lerp(0.72, 1.24, Math.random())
+          : cloudEmitter
+            ? cloudOutward * speed * lerp(0.24, 0.62, Math.random())
+            : Math.cos(angle) * speed) +
+        sideBias *
+          lerp(12, 46, Math.random()) *
+          (holdAura
+            ? rimEmitter
+              ? lerp(0.22, 0.44, holdHeat)
+              : lerp(0.04, 0.12, holdHeat)
+            : (0.24 + progress * 0.76) * lerp(1, 0.36, Math.min(1, explosionCloud))) +
+        dumpDirection * dumpPulse * lerp(20, 82, Math.random()),
+      vy:
+        (trailEmitter
+          ? trailDirY * speed * lerp(0.64, 1.12, Math.random())
+          : cloudEmitter
+            ? -speed * lerp(0.12, 0.42, Math.random())
+            : Math.sin(angle) * speed * lerp(0.98, 1.2, Math.random())) -
+        (shoulderEmitter
+          ? speed * 0.18
+          : bodyEmitter
+            ? speed * 0.08
+            : darkEnergy > 0.2
+              ? speed * 0.04
+              : 0),
+      size:
+        size *
+        (trailEmitter
+          ? 0.64
+          : cloudEmitter
+            ? 1.28 + explosionCloud * 0.18
+          : bodyEmitter
+          ? 0.96
+          : layer === "base"
+            ? 1.28
+            : layer === "lick"
+              ? 0.94
+              : 1.04),
+      alpha: alpha * (reeanaAuraData.transformedHold ? 1.18 : 1),
+      seed: Math.random() * TAU,
+      heat,
+      edge,
+      layer,
+      swell: Math.random(),
+      shoulderEmitter,
+      bodyEmitter,
+      rimEmitter,
+      cloudEmitter,
+      trailEmitter,
+    });
+  }
+
+  function spawnReeanaAuraSparkParticle(system, reeanaAuraData, dpr = 1) {
+    const { sparkA, sparkB } = reeanaAuraData.particleMetrics;
+    const progress = clamp(reeanaAuraData.progress, 0, 1);
+    const sequence = getReeanaAuraSequenceProfile(reeanaAuraData);
+    const originX = reeanaAuraData.origin.x * dpr;
+    const originY = reeanaAuraData.origin.y * dpr;
+    const shellX = Math.max(20, reeanaAuraData.shell.x * dpr);
+    const shellY = Math.max(36, reeanaAuraData.shell.y * dpr);
+    const sideBias = Math.random() < 0.5 ? -1 : 1;
+    const speed = Math.max(
+      30,
+      randomSpread(
+        sparkA[3] * sequence.sparkSpeedMood,
+        sparkA[3] * sparkB[0] * 0.7 * sequence.sparkSpeedMood,
+      ),
+    );
+    const angle =
+      -Math.PI / 2 + randomSpread(0, reeanaAuraData.particleMetrics.fireA[3] * 1.2);
+    system.sparks.push({
+      x:
+        originX +
+        sideBias * shellX * lerp(0.16, 0.42, Math.random()) +
+        randomSpread(0, shellX * 0.12),
+      y: originY + shellY * 0.5 + randomSpread(0, shellY * 0.08),
+      vx:
+        Math.cos(angle) * speed +
+        sideBias * lerp(22, 54, Math.random()) * (0.18 + progress * 0.56),
+      vy: Math.sin(angle) * speed,
+      size: Math.max(
+        6 * dpr,
+        randomSpread(sparkA[1] * dpr, sparkA[1] * sparkA[2] * dpr),
+      ),
+      alpha: 0.42,
+      seed: Math.random() * TAU,
+    });
+  }
+
+  function spawnReeanaAuraHeartParticle(system, reeanaAuraData, dpr = 1) {
+    const progress = clamp(reeanaAuraData.progress, 0, 1);
+    const sequence = getReeanaAuraSequenceProfile(reeanaAuraData);
+    const footX = reeanaAuraData.footOrigin.x * dpr;
+    const footY = reeanaAuraData.footOrigin.y * dpr;
+    const shellX = Math.max(20, reeanaAuraData.shell.x * dpr);
+    const shellY = Math.max(36, reeanaAuraData.shell.y * dpr);
+    const sideBias = Math.random() < 0.5 ? -1 : 1;
+    const shoulderLift = Math.random() < (reeanaAuraData.transformedHold ? 0.08 : 0.16);
+    const size =
+      lerp(16, 30, Math.random()) *
+      dpr *
+      (reeanaAuraData.transformedHold ? 0.88 : 0.96 + progress * 0.28);
+    const speed =
+      lerp(84, 188, Math.random()) *
+      (0.92 + progress * 0.26) *
+      sequence.heartSpeedMood;
+    const angle =
+      -Math.PI / 2 +
+      randomSpread(0, reeanaAuraData.transformedHold ? 0.18 : 0.34 + progress * 0.12);
+    system.hearts.push({
+      x:
+        footX +
+        sideBias * shellX * lerp(0.18, 0.5, Math.random()) +
+        randomSpread(0, shellX * (reeanaAuraData.transformedHold ? 0.08 : 0.14)),
+      y:
+        footY +
+        shellY * (shoulderLift ? -0.16 : 0.1) +
+        randomSpread(0, shellY * 0.05),
+      vx:
+        Math.cos(angle) * speed +
+        sideBias * lerp(8, 22, Math.random()) * (reeanaAuraData.transformedHold ? 0.18 : 0.22 + progress * 0.4),
+      vy:
+        Math.sin(angle) * speed *
+        (shoulderLift
+          ? lerp(sequence.heartLift, sequence.heartLift + 0.14, Math.random())
+          : lerp(sequence.heartLift * 0.92, sequence.heartLift, Math.random())),
+      size: size * (shoulderLift ? 0.92 : 1.06),
+      alpha: 0.46 + Math.random() * 0.14,
+      seed: Math.random() * TAU,
+      spin: Math.random(),
+      shoulderLift,
+    });
+  }
+
+  function buildReeanaAuraSpriteParticleData(reeanaAuraData, dpr = 1) {
+    const system = getReeanaAuraSystem();
+    const dt = clamp(state.time - (system.lastTime ?? state.time), 1 / 240, 0.05);
+    system.lastTime = state.time;
+    if (!reeanaAuraData?.active) {
+      resetReeanaAuraSystem();
+      return {
+        baseData: new Float32Array(0),
+        baseCount: 0,
+        midData: new Float32Array(0),
+        midCount: 0,
+        lickData: new Float32Array(0),
+        lickCount: 0,
+        sparkData: new Float32Array(0),
+        sparkCount: 0,
+        heartBackData: new Float32Array(0),
+        heartBackCount: 0,
+        heartData: new Float32Array(0),
+        heartCount: 0,
+      };
+    }
+
+    const { fireA, fireB, sparkA, sparkB } = reeanaAuraData.particleMetrics;
+    const progress = clamp(reeanaAuraData.progress, 0, 1);
+    const intensity = clamp(reeanaAuraData.intensity, 0, 1.5);
+    const eruption = clamp(reeanaAuraData.eruption || 0, 0, 1.4);
+    const residualHeat = clamp(reeanaAuraData.residualHeat || 0, 0, 1);
+    const dumpPulse = clamp(reeanaAuraData.dumpPulse || 0, 0, 1);
+    const dumpDirection = clamp(reeanaAuraData.dumpDirection || 0, -1, 1);
+    const flashTrailPower = clamp(reeanaAuraData.flashTrailPower || 0, 0, 1.2);
+    const darkEnergy = clamp(reeanaAuraData.darkEnergy || 0, 0, 1);
+    const explosionCloud = clamp(reeanaAuraData.explosionCloud || 0, 0, 1.5);
+    const sequence = getReeanaAuraSequenceProfile(reeanaAuraData);
+    const emitRate = fireA[0] * sequence.fireEmitBoost * (1 + flashTrailPower * 0.55);
+    const maxFireCap = reeanaAuraData.finalAura ? 3400 : explosionCloud > 0.05 ? 3100 : 2600;
+    const fireCap = Math.min(
+      maxFireCap,
+      Math.round(
+        lerp(420, 2200, progress) *
+          (0.94 + intensity * 0.1) *
+          (reeanaAuraData.transformedHold
+            ? 0.88 +
+              sequence.fireEmitBoost * 0.14 +
+              residualHeat * 0.12 +
+              dumpPulse * 0.12 +
+              flashTrailPower * 0.14 +
+              darkEnergy * 0.18
+            : 0.92 + eruption * 0.9 + explosionCloud * 0.26),
+      ),
+    );
+    const sparkCap = Math.min(
+      54,
+      Math.round(
+        lerp(4, 40, progress) *
+          (0.92 + intensity * 0.12) *
+          sequence.sparkEmitBoost,
+      ),
+    );
+    const heartCap = Math.min(
+      28,
+      Math.round(
+        lerp(4, 24, progress) *
+          (0.94 + intensity * 0.12) *
+          sequence.heartEmitBoost,
+      ),
+    );
+    const fireDeathPerSecond = fireB[2] * 60 * sequence.fireDeathMul;
+    const fireTriangleness =
+      sparkB[2] * sequence.fireTrianglenessMul * (1 + darkEnergy * 0.22);
+    const windStrength =
+      lerp(10, 28, progress) *
+      sequence.windStrengthMul *
+      (1 + darkEnergy * 0.44 + explosionCloud * 0.18);
+    const windTurbulence = fireB[3] * 9000 * (1 + darkEnergy * 0.8);
+    const sparkDeathPerSecond = sparkB[1] * 60 * sequence.sparkDeathMul;
+    const heartDeathPerSecond = reeanaAuraData.transformedHold
+      ? lerp(0.5, 0.16, residualHeat)
+      : lerp(0.08, 0.028, progress) * sequence.heartDeathMul;
+    const idleDamping = sequence.damping;
+    const originX = reeanaAuraData.origin.x * dpr;
+    const originY = reeanaAuraData.origin.y * dpr;
+    const shellX = Math.max(20, reeanaAuraData.shell.x * dpr);
+    const shellY = Math.max(36, reeanaAuraData.shell.y * dpr);
+
+    system.fireCarry += emitRate * dt;
+    let fireSpawnCount = 0;
+    const fireSpawnLimit = Math.ceil(emitRate * dt * 1.4 + 6);
+    while (system.fireCarry >= 1 && fireSpawnCount < fireSpawnLimit) {
+      if (system.fire.length >= fireCap) {
+        if (!reeanaAuraData.transformedHold || dumpPulse < 0.08) {
+          system.fireCarry = Math.min(system.fireCarry, 1);
+          break;
+        }
+        system.fire.shift();
+      }
+      spawnReeanaAuraFireParticle(system, reeanaAuraData, dpr);
+      system.fireCarry -= 1;
+      fireSpawnCount += 1;
+    }
+
+    system.sparkCarry += sparkA[0] * sequence.sparkEmitBoost * dt;
+    while (system.sparkCarry >= 1 && system.sparks.length < sparkCap) {
+      spawnReeanaAuraSparkParticle(system, reeanaAuraData, dpr);
+      system.sparkCarry -= 1;
+    }
+
+    system.heartCarry +=
+      lerp(2.4, 12, progress) *
+      sequence.heartEmitBoost *
+      (0.96 + intensity * 0.16) *
+      dt;
+    while (system.heartCarry >= 1 && system.hearts.length < heartCap) {
+      spawnReeanaAuraHeartParticle(system, reeanaAuraData, dpr);
+      system.heartCarry -= 1;
+    }
+
+    let averageX = 0;
+    if (system.fire.length) {
+      for (const particle of system.fire) {
+        averageX += particle.x;
+      }
+      averageX /= system.fire.length;
+    }
+    const plumeCenterX = reeanaAuraData.transformedHold
+      ? originX + dumpDirection * dumpPulse * shellX * 0.05
+      : averageX;
+
+    const fireNext = [];
+    for (const particle of system.fire) {
+      const liftRatio = clamp(
+        (reeanaAuraData.footOrigin.y * dpr + shellY * 0.22 - particle.y) /
+          Math.max(1, shellY * 2.24),
+        0,
+        1,
+      );
+      const swirl =
+        Math.sin(
+          particle.x * 0.011 +
+            particle.y * 0.003 +
+            state.time * (1.8 + progress * 1.4) +
+            particle.seed,
+        ) +
+        Math.cos(
+          particle.y * 0.008 -
+            state.time * (1.3 + progress * 0.8) +
+            particle.seed * 0.7,
+        );
+      particle.vx += swirl * windStrength * dt * (0.42 + particle.edge * 0.38);
+      particle.vx +=
+        (plumeCenterX - particle.x) *
+        dt *
+        (reeanaAuraData.transformedHold
+          ? lerp(0.22, particle.rimEmitter ? 0.76 : 0.54, liftRatio)
+          : lerp(0.08, 0.34, liftRatio));
+      particle.vx +=
+        Math.sin(state.time * 4.8 + particle.seed * 1.7 + liftRatio * 5.2) *
+        dt *
+        lerp(4, 16, liftRatio);
+      if (reeanaAuraData.transformedHold) {
+        particle.vx +=
+          dumpDirection *
+          Math.max(dumpPulse, flashTrailPower * 0.7) *
+          dt *
+          lerp(26, 96, liftRatio);
+      }
+      if (explosionCloud > 0.05) {
+        const outward = Math.sign(particle.x - originX) || 1;
+        particle.vx += outward * explosionCloud * dt * lerp(20, 118, liftRatio);
+        particle.vy -= explosionCloud * dt * lerp(4, 28, 1 - liftRatio);
+      }
+      particle.vx += Math.sin(state.time * 7.2 + particle.seed) * dt * windTurbulence;
+      const liftForce = particle.trailEmitter
+        ? 0.2 + particle.heat * 0.18
+        : particle.cloudEmitter
+          ? 0.28 + particle.heat * 0.22
+          : particle.shoulderEmitter
+            ? 0.46
+            : particle.bodyEmitter
+              ? 0.72 + particle.heat * 0.36
+              : 0.84 + particle.heat * 0.5 + liftRatio * 0.18;
+      particle.vy -=
+        dt *
+        lerp(18, 52, progress) *
+        liftForce;
+      particle.x += particle.vx * dt;
+      particle.y += particle.vy * dt;
+      particle.vx *= idleDamping;
+      particle.vy *= reeanaAuraData.transformedHold ? idleDamping : 0.996;
+      particle.alpha -=
+        fireDeathPerSecond * dt +
+        Math.abs(plumeCenterX - particle.x) * fireTriangleness * 60 * dt;
+      particle.size *= 1 + dt * (particle.layer === "base" ? 0.42 : 0.18);
+      if (particle.layer !== "base") {
+        particle.vx *= 0.996;
+      }
+      if (
+        particle.alpha > 0.002 &&
+        particle.y > -particle.size * 2 &&
+        particle.size < state.viewport.height * dpr
+      ) {
+        fireNext.push(particle);
+      }
+    }
+    system.fire = fireNext.slice(-fireCap);
+
+    const sparkNext = [];
+    for (const particle of system.sparks) {
+      const swirl =
+        Math.sin(
+          particle.x * 0.012 + state.time * 3.2 + particle.seed * 0.8,
+        ) *
+        18;
+      particle.vx += swirl * dt;
+      particle.vy -= dt * lerp(8, 18, progress);
+      particle.x += particle.vx * dt;
+      particle.y += particle.vy * dt;
+      particle.vx *= reeanaAuraData.transformedHold ? 0.9 : 0.995;
+      particle.vy *= reeanaAuraData.transformedHold ? 0.9 : 0.997;
+      particle.alpha -= sparkDeathPerSecond * dt;
+      particle.size *= 1 + dt * 0.12;
+      if (
+        particle.alpha > 0.01 &&
+        particle.y > -particle.size * 2 &&
+        particle.size < state.viewport.height * dpr
+      ) {
+        sparkNext.push(particle);
+      }
+    }
+    system.sparks = sparkNext.slice(-sparkCap);
+
+    const heartNext = [];
+    for (const particle of system.hearts) {
+      const swirl =
+        Math.sin(state.time * 3.8 + particle.seed) * 14 +
+        Math.cos(particle.y * 0.006 + state.time * 1.7 + particle.seed * 0.4) * 8;
+      const outward = particle.x >= originX ? 1 : -1;
+      particle.vx += swirl * dt;
+      if (reeanaAuraData.transformedHold) {
+        particle.vx += outward * dt * lerp(30, 68, residualHeat);
+      }
+      particle.vy -=
+        dt *
+        (particle.shoulderLift
+          ? lerp(18, 34, progress)
+          : lerp(10, 24, progress)) *
+        (reeanaAuraData.transformedHold ? 1.28 : 1);
+      particle.x += particle.vx * dt;
+      particle.y += particle.vy * dt;
+      particle.vx *= reeanaAuraData.transformedHold ? 0.972 : 0.994;
+      particle.vy *= reeanaAuraData.transformedHold ? 0.976 : 0.996;
+      particle.alpha -= heartDeathPerSecond * dt;
+      particle.size *= 1 + dt * 0.08;
+      if (
+        particle.alpha > 0.02 &&
+        particle.y > -particle.size * 2 &&
+        particle.size < state.viewport.height * dpr
+      ) {
+        heartNext.push(particle);
+      }
+    }
+    system.hearts = heartNext.slice(-heartCap);
+
+    const base = [];
+    const mid = [];
+    const licks = [];
+    const sparks = [];
+    const heartBack = [];
+    const hearts = [];
+    for (const particle of system.fire) {
+      const whiteHot = Math.max(0, particle.heat - 0.72) / 0.28;
+      const color = getReeanaFireParticleColor(
+        progress,
+        particle.heat,
+        particle.edge,
+        darkEnergy,
+      );
+      const target =
+        particle.layer === "base" ? base : particle.layer === "lick" ? licks : mid;
+      const centerDistance = Math.abs(particle.x - originX) / shellX;
+      const heightRatio = clamp(
+        (originY + shellY * 1.18 - particle.y) / Math.max(1, shellY * 2.1),
+        0,
+        1,
+      );
+      const centerGap =
+        particle.layer === "base"
+          ? clamp(centerDistance * 1.8 + (1 - heightRatio) * 0.34, 0.14, 1)
+          : clamp(centerDistance * 3.8 + (1 - heightRatio) * 0.32, 0.12, 1);
+      const bodyTop = originY - shellY * 0.86;
+      const bodyBottom = reeanaAuraData.footOrigin.y * dpr + shellY * 0.08;
+      const inBodyBand = particle.y >= bodyTop && particle.y <= bodyBottom;
+      const bodySideClear = clamp(
+        (Math.abs(particle.x - originX) - shellX * 0.22) / Math.max(1, shellX * 0.3),
+        0,
+        1,
+      );
+      const bodyMask = inBodyBand
+        ? reeanaAuraData.transformedHold
+          ? lerp(0.26, 1, bodySideClear) *
+            (particle.bodyEmitter ? 1.12 : 1)
+          : lerp(0.18, 1, bodySideClear)
+        : 1;
+      const alpha =
+        particle.alpha *
+        (particle.layer === "base" ? 0.58 : particle.layer === "lick" ? 0.98 : 0.78) *
+        (0.84 + whiteHot * 0.24 + darkEnergy * 0.1) *
+        centerGap *
+        bodyMask;
+      target.push(
+        particle.x,
+        particle.y,
+        particle.size,
+        clamp(color.r + whiteHot * 0.08, 0, 1),
+        clamp(color.g + whiteHot * 0.18, 0, 1),
+        clamp(color.b + whiteHot * 0.08, 0, 1),
+        alpha,
+      );
+    }
+    for (const particle of system.sparks) {
+      sparks.push(
+        particle.x,
+        particle.y,
+        particle.size,
+        lerp(1.0, 0.5, darkEnergy),
+        lerp(0.78, 0.06, darkEnergy),
+        lerp(0.98, 1.0, darkEnergy),
+        particle.alpha,
+      );
+    }
+    for (const particle of system.hearts) {
+      const verticalLift = clamp(
+        (reeanaAuraData.footOrigin.y * dpr - particle.y) / Math.max(1, shellY * 1.8),
+        0,
+        1,
+      );
+      const inBodyBand =
+        particle.y >= originY - shellY * 0.78 &&
+        particle.y <= reeanaAuraData.footOrigin.y * dpr + shellY * 0.04;
+      const bodySideClear = clamp(
+        (Math.abs(particle.x - originX) - shellX * 0.18) / Math.max(1, shellX * 0.3),
+        0,
+        1,
+      );
+      const baseAlpha =
+        particle.alpha *
+        (reeanaAuraData.transformedHold ? 0.78 : 1.04) *
+        (0.92 + verticalLift * 0.32) *
+        (inBodyBand ? bodySideClear : 1);
+      heartBack.push(
+        particle.x,
+        particle.y,
+        particle.size * 1.9,
+        lerp(0.98, 0.34, darkEnergy),
+        lerp(clamp(0.3 + verticalLift * 0.16, 0, 1), 0.02, darkEnergy),
+        lerp(clamp(0.92 + verticalLift * 0.08, 0, 1), 1.0, darkEnergy),
+        baseAlpha * 0.32,
+      );
+      hearts.push(
+        particle.x,
+        particle.y,
+        particle.size * 1.18,
+        lerp(1.0, 0.74, darkEnergy),
+        lerp(clamp(0.48 + verticalLift * 0.3, 0, 1), 0.18, darkEnergy),
+        lerp(clamp(0.86 + verticalLift * 0.12, 0, 1), 1.0, darkEnergy),
+        baseAlpha,
+      );
+    }
+
+    return {
+      baseData: new Float32Array(base),
+      baseCount: base.length / REEANA_GL_PARTICLE_STRIDE,
+      midData: new Float32Array(mid),
+      midCount: mid.length / REEANA_GL_PARTICLE_STRIDE,
+      lickData: new Float32Array(licks),
+      lickCount: licks.length / REEANA_GL_PARTICLE_STRIDE,
+      sparkData: new Float32Array(sparks),
+      sparkCount: sparks.length / REEANA_GL_PARTICLE_STRIDE,
+      heartBackData: new Float32Array(heartBack),
+      heartBackCount: heartBack.length / REEANA_GL_PARTICLE_STRIDE,
+      heartData: new Float32Array(hearts),
+      heartCount: hearts.length / REEANA_GL_PARTICLE_STRIDE,
+    };
+  }
+
+  function drawAuraParticleBatch(gl, texture, data, count) {
+    if (
+      !gl ||
+      !texture ||
+      !data ||
+      !count ||
+      !fogRenderer.particleProgram ||
+      !fogRenderer.particleBuffer ||
+      !fogRenderer.particleAttribs ||
+      !fogRenderer.particleUniforms
+    ) {
+      return;
+    }
+
+    const stride = REEANA_GL_PARTICLE_STRIDE * Float32Array.BYTES_PER_ELEMENT;
+    gl.bindBuffer(gl.ARRAY_BUFFER, fogRenderer.particleBuffer);
+    gl.bufferData(
+      gl.ARRAY_BUFFER,
+      data.subarray(0, count * REEANA_GL_PARTICLE_STRIDE),
+      gl.DYNAMIC_DRAW,
+    );
+    gl.enableVertexAttribArray(fogRenderer.particleAttribs.position);
+    gl.vertexAttribPointer(
+      fogRenderer.particleAttribs.position,
+      2,
+      gl.FLOAT,
+      false,
+      stride,
+      0,
+    );
+    gl.enableVertexAttribArray(fogRenderer.particleAttribs.size);
+    gl.vertexAttribPointer(
+      fogRenderer.particleAttribs.size,
+      1,
+      gl.FLOAT,
+      false,
+      stride,
+      2 * Float32Array.BYTES_PER_ELEMENT,
+    );
+    gl.enableVertexAttribArray(fogRenderer.particleAttribs.color);
+    gl.vertexAttribPointer(
+      fogRenderer.particleAttribs.color,
+      4,
+      gl.FLOAT,
+      false,
+      stride,
+      3 * Float32Array.BYTES_PER_ELEMENT,
+    );
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.uniform1i(fogRenderer.particleUniforms.texture, 0);
+    gl.drawArrays(gl.POINTS, 0, count);
+  }
+
+  function renderReeanaAuraParticles(gl, reeanaAuraData, dpr = 1) {
+    if (!gl || !fogRenderer.particleProgram || !fogRenderer.particleUniforms) {
+      resetReeanaAuraSystem();
+      return;
+    }
+
+    const particleData = buildReeanaAuraSpriteParticleData(reeanaAuraData, dpr);
+    if (
+      !particleData.baseCount &&
+      !particleData.midCount &&
+      !particleData.lickCount &&
+      !particleData.sparkCount &&
+      !particleData.heartBackCount &&
+      !particleData.heartCount
+    ) {
+      return;
+    }
+
+    gl.useProgram(fogRenderer.particleProgram);
+    gl.uniform2f(
+      fogRenderer.particleUniforms.resolution,
+      fogCanvas.width || 1,
+      fogCanvas.height || 1,
+    );
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+    drawAuraParticleBatch(
+      gl,
+      fogRenderer.textures.reeanaHeart,
+      particleData.heartBackData,
+      particleData.heartBackCount,
+    );
+    drawAuraParticleBatch(
+      gl,
+      fogRenderer.textures.reeanaThickGradient,
+      particleData.baseData,
+      particleData.baseCount,
+    );
+    drawAuraParticleBatch(
+      gl,
+      fogRenderer.textures.reeanaGradient,
+      particleData.midData,
+      particleData.midCount,
+    );
+    drawAuraParticleBatch(
+      gl,
+      fogRenderer.textures.reeanaFlame,
+      particleData.lickData,
+      particleData.lickCount,
+    );
+    drawAuraParticleBatch(
+      gl,
+      fogRenderer.textures.reeanaGradient,
+      particleData.sparkData,
+      particleData.sparkCount,
+    );
+    drawAuraParticleBatch(
+      gl,
+      fogRenderer.textures.reeanaHeart,
+      particleData.heartData,
+      particleData.heartCount,
+    );
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  }
+
+  function drawDialogueSceneReeanaTransformationBurst(
+    effect,
+    reeanaEntry,
+    transitionRatio = 0,
+  ) {
+    const burstState = getReeanaTransformationBurstState(effect, reeanaEntry);
+    if (!burstState) {
+      return;
+    }
+    const {
+      transitionActive,
+      intensity,
+      sustainIntensity,
+      projectionScale,
+      originX,
+      originY,
+      whitePulse,
+      pinkPulse,
+      reach,
+      shellWidth,
+      shellHeight,
+      coreWidth,
+      coreHeight,
+    } = burstState;
 
     ctx.save();
     ctx.globalCompositeOperation = "screen";
@@ -10971,93 +15321,10 @@
   }
 
   function drawDialogueSceneCenterFocus(effect, sceneSpeaker, transitionRatio = 0) {
-    const focusActors = getDialogueSceneFocusActors(effect);
-    if (!focusActors.length) {
+    const focusEntries = buildDialogueSceneFocusEntries(effect);
+    if (!focusEntries.length) {
       return;
     }
-
-    const centerX = state.viewport.width * 0.5;
-    const stageBaseY = clamp(state.viewport.height * 0.62, 312, 486);
-    const playerStageX = centerX - clamp(state.viewport.width * 0.05, 44, 82);
-    const bossStageX = centerX + clamp(state.viewport.width * 0.075, 72, 126);
-    const sceneScale = clamp(state.viewport.height / 860, 1.08, 1.24);
-
-    const focusEntries = focusActors
-      .map(({ actor, role }) => {
-        const introWalkRatio =
-          role === "introReeana"
-            ? clamp(
-                actor.sceneModeAge /
-                  Math.max(
-                    0.01,
-                    actor.sceneWalkDuration || REEANA_BASE_INTRO_WALK_IN_DURATION,
-                  ),
-                0,
-                1,
-              )
-            : 1;
-        const introWalkEase =
-          role === "introReeana"
-            ? introWalkRatio * introWalkRatio * (3 - 2 * introWalkRatio)
-            : 1;
-        const basePoint =
-          role === "player"
-            ? {
-                x: focusActors.length > 1 ? playerStageX : centerX,
-                y: stageBaseY,
-              }
-            : role === "introReeana"
-              ? {
-                  x:
-                    bossStageX +
-                    lerp(
-                      clamp(state.viewport.width * 0.26, 180, 320),
-                      0,
-                      introWalkEase,
-                    ),
-                  y: stageBaseY + 10,
-                }
-            : role === "defeatedReeana" ||
-                role === "summonReeana"
-              ? {
-                  x: bossStageX,
-                  y: stageBaseY + 10,
-                }
-              : {
-                  x: centerX,
-                  y: stageBaseY,
-                };
-        const point =
-          role === "player"
-              ? {
-                  x: basePoint.x,
-                  y: basePoint.y + Math.sin(effect.age * 1.8) * 1.2,
-                }
-            : role === "introReeana"
-              ? {
-                  x: basePoint.x,
-                  y:
-                    basePoint.y +
-                    Math.sin(actor.sceneLoopTime * 7.2) *
-                      lerp(0.2, 1.4, 1 - introWalkRatio),
-                }
-            : basePoint;
-        const projectionScale =
-          role === "player" ? sceneScale : Math.min(1.28, sceneScale * 1.04);
-        const drawState = getDialogueSceneActorDrawState(actor, role);
-        return {
-          actor,
-          role,
-          point,
-          projectionScale,
-          drawState,
-        };
-      })
-      .sort(
-        (a, b) =>
-          getDrawSortValue(a.actor.x, a.actor.y) -
-          getDrawSortValue(b.actor.x, b.actor.y),
-      );
 
     const focusCenterX =
       focusEntries.reduce((sum, entry) => sum + entry.point.x, 0) /
@@ -13112,15 +17379,30 @@
   }
 
   function render() {
+    const uiShake = state.uiShake * 16;
+    const uiShakeX = uiShake ? (Math.random() - 0.5) * uiShake : 0;
+    const uiShakeY = uiShake ? (Math.random() - 0.5) * uiShake : 0;
+    syncUiShake(uiShakeX, uiShakeY);
     const shake = state.cameraShake * 12;
     const shakeX = shake ? (Math.random() - 0.5) * shake : 0;
     const shakeY = shake ? (Math.random() - 0.5) * shake : 0;
     const dialogueEffect = getDialogueSceneEffect();
     const reeanaBaseIntro = getReeanaBaseIntroEffect();
     const reeanaEndingVictory = getReeanaEndingVictoryEffect();
+    const reeanaTransformationBurstState =
+      getReeanaTransformationBurstState(dialogueEffect);
     const dialogueActive = Boolean(dialogueEffect);
     const showWorldDuringDialogue = Boolean(dialogueEffect?.showWorldDuringDialogue);
+    const showFog =
+      state.phase !== "intro" &&
+      state.phase !== "select" &&
+      (
+        !dialogueActive ||
+        showWorldDuringDialogue ||
+        Boolean(reeanaTransformationBurstState)
+      );
     state.cameraShake = Math.max(0, state.cameraShake - 0.05);
+    state.uiShake = Math.max(0, state.uiShake - 0.06);
 
     ctx.save();
     ctx.translate(shakeX, shakeY);
@@ -13202,6 +17484,12 @@
     }
     drawBanner();
     ctx.restore();
+    renderFogOverlay(
+      shakeX,
+      shakeY,
+      showFog,
+      reeanaTransformationBurstState,
+    );
     drawRailAdvancePrompt();
     drawReeanaEndingVictoryFlash(reeanaEndingVictory, shakeX, shakeY);
     drawDialogueScene();
@@ -13369,11 +17657,21 @@
       startDebugScene("reeana-dialogue", { syncUrl: true });
     });
 
+    fogToggleButton.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!state.visuals.webglReady) {
+        return;
+      }
+      setGlEffectsEnabled(!state.visuals.glEffectsEnabled);
+    });
+
   }
 
   function init() {
     renderClassCards();
     renderSelectedSummary();
+    initFogRenderer();
     syncUiState();
     updateHud();
     resizeCanvas();

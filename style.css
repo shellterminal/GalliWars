@@ -97,6 +97,13 @@ canvas {
   min-height: 100svh;
 }
 
+.app-shell {
+  --ui-shake-x: 0px;
+  --ui-shake-y: 0px;
+  transform: translate(var(--ui-shake-x), var(--ui-shake-y));
+  will-change: transform;
+}
+
 .game-stage {
   overflow: hidden;
   background:
@@ -146,6 +153,15 @@ canvas {
   display: block;
   width: 100%;
   height: 100%;
+}
+
+#fogCanvas {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
 }
 
 .game-chrome,
@@ -324,6 +340,24 @@ canvas {
   cursor: default;
   transform: none;
   filter: none;
+}
+
+.status-toggle {
+  min-width: 92px;
+}
+
+.status-toggle[aria-pressed="true"] {
+  border-color: #7aa294;
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.08), transparent 24%),
+    linear-gradient(180deg, #315049, #1b2e2a);
+}
+
+.status-toggle[aria-pressed="false"] {
+  border-color: #5b6470;
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.06), transparent 24%),
+    linear-gradient(180deg, #2b3843, #17232d);
 }
 
 .status-pill span {
@@ -1171,6 +1205,15 @@ canvas {
     padding: 4px 6px;
   }
 
+  .run-status {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
+  .status-action {
+    min-height: 28px;
+  }
+
   .bar-group {
     padding: 4px 5px;
   }
@@ -1285,6 +1328,16 @@ canvas {
   .status-pill strong,
   .bar-meta strong {
     font-size: 0.58rem;
+  }
+
+  .status-action {
+    min-width: 96px;
+    padding: 0 8px;
+    font-size: 0.42rem;
+  }
+
+  .status-toggle {
+    min-width: 78px;
   }
 
   .intro-modal {
