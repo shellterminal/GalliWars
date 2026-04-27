@@ -13,6 +13,7 @@
           id="gameCanvas"
           aria-label="Isometric dungeon crawler demo"
         ></canvas>
+        <canvas id="fogCanvas" aria-hidden="true"></canvas>
 
         <div class="game-chrome">
           <div class="hud-stack">
@@ -46,6 +47,14 @@
                   type="button"
                 >
                   Debug Cutscene
+                </button>
+                <button
+                  id="fogToggleButton"
+                  class="status-action status-toggle"
+                  type="button"
+                  aria-pressed="true"
+                >
+                  GL FX On
                 </button>
               </div>
             </div>
